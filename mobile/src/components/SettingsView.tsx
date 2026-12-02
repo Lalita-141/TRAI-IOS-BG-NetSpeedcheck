@@ -13,6 +13,7 @@ import {
   Modal,
   TextInput,
   Platform,
+  Image,
 } from 'react-native';
 import { AppConfig } from '../types';
 import { getConfig, saveConfig, getDeviceId } from '../config';
@@ -23,7 +24,6 @@ import {
   LanguageIcon,
   DataUsageIcon,
   FaqIcon,
-  TutorialVideoIcon,
   InfoCircleIcon,
   ShareAppIcon,
   StarFeedbackIcon,
@@ -46,7 +46,6 @@ type ActiveModal =
   | 'language'
   | 'data_usage'
   | 'faq'
-  | 'tutorial'
   | 'about'
   | 'feedback'
   | 'label'
@@ -72,38 +71,15 @@ const FAQ_ITEMS = [
   },
   {
     q: 'How is Video Streaming performance tested?',
-    a: 'Our video test measures Time to First Byte (TTFB), player startup delay, and buffer stability across simulated media chunk streams.',
+    a: 'Our video test measures Time to First Byte (TTFB), player startup delay, and download speed of a test video stream from the server. It also times a test web page.',
   },
   {
     q: 'Does background monitoring exhaust mobile data?',
-    a: 'Background probes are lightweight (1-2 MB). You can also enable "Wi-Fi Only Mode" under About Data Usage to completely prevent cellular quota consumption.',
+    a: 'Each speed test measures for about 8 seconds each way and can use up to 100 MB download and 50 MB upload on a fast connection, so short test intervals use a lot of data. You can also enable "Wi-Fi Only Mode" under About Data Usage to completely prevent cellular quota consumption.',
   },
   {
     q: 'How long are test samples stored on the server?',
     a: 'Measurement telemetry uploaded to the backend is automatically purged after 90 days in accordance with automated data retention policies.',
-  },
-];
-
-const TUTORIAL_VIDEOS = [
-  {
-    title: '1. Getting Started with NetSpeed Monitor',
-    duration: '2:15 min',
-    desc: 'Learn how to run 5G/4G QoS speed tests, monitor background telemetry, and understand latency.',
-  },
-  {
-    title: '2. Understanding Video & Browser QoS Testing',
-    duration: '3:40 min',
-    desc: 'Deep-dive into video TTFB, buffer stall ratio, and simulated browsing experience scores.',
-  },
-  {
-    title: '3. Exploring Network Coverage Heatmaps',
-    duration: '4:10 min',
-    desc: 'Navigate hexagonal cell coverage maps, switch between carriers, and inspect local verified grids.',
-  },
-  {
-    title: '4. Exporting & Managing QoS Records',
-    duration: '1:50 min',
-    desc: 'Learn how to export measurement logs to CSV/JSON spreadsheets and manage backend retention.',
   },
 ];
 
@@ -122,7 +98,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
 
   // New Settings Sub-Modals
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
-  const [selectedLabel, setSelectedLabel] = useState('Outdoor');
+  const [selectedLabel, setSelectedLabel] = useState<string | null>(null);
   const [feedbackRating, setFeedbackRating] = useState(5);
   const [feedbackCategory, setFeedbackCategory] = useState('General');
   const [feedbackComments, setFeedbackComments] = useState('');
@@ -144,6 +120,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
     setDownloadMB(config.downloadMB);
     setUploadMB(config.uploadMB);
     setWifiOnly(config.wifiOnly);
+    setSelectedLabel(config.testLabel ?? null);
     setMaxHistoryLimit(config.maxHistoryLimit || 500);
     setDeviceId(id);
     setSampleCount(capacity.count);
@@ -373,37 +350,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
     if (!deviceId) return;
     setIsSyncingCloudHistory(true);
     try {
-      const res = await uploader.fetchDeviceHistory(deviceId, 200);
-      if (res.success && res.samples && res.samples.length > 0) {
-        let imported = 0;
-        for (const s of res.samples) {
-          await sampleStore.add({
-            id: s.id,
-            device_id: s.device_id,
-            ts: s.ts,
-            test_type: s.test_type || 'speed',
-            down_mbps: s.down_mbps,
-            up_mbps: s.up_mbps,
-            latency_ms: s.latency_ms,
-            jitter_ms: s.jitter_ms,
-            packet_loss_pct: s.packet_loss_pct,
-            network: s.network,
-            radio: s.radio,
-            carrier: s.carrier,
-            device_model: s.device_model,
-            os_platform: s.os_platform,
-            location_type: s.location_type,
-            lat: s.lat,
-            lng: s.lng,
-            accuracy: s.accuracy,
-          });
-          imported++;
-        }
+      // Refreshes the offline history cache from the server (does not re-queue records for upload)
+      const res = await uploader.syncHistoryFromServer(true);
+      if (!res.success) {
+        Alert.alert('Sync Failed', res.error || 'Unable to connect to server.');
+      } else if (res.count && res.count > 0) {
         const capacity = await sampleStore.getCapacityInfo();
         setSampleCount(capacity.count);
         Alert.alert(
           'Cloud Sync Complete',
-          `Successfully synchronized ${res.samples.length} measurement record(s) from the server!`
+          `Successfully synchronized ${res.count} measurement record(s) from the server!`
         );
       } else {
         Alert.alert('Cloud Sync', 'No historical records found for this device on the server.');
@@ -422,7 +378,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
     { label: '15m', value: 900 },
     { label: '30m', value: 1800 },
   ];
-  const payloadOptions = [1, 2, 5, 10];
   const historyLimitOptions = [100, 250, 500, 1000, 2500, 5000];
 
   return (
@@ -473,7 +428,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
           <View style={styles.settingCardContent}>
             <Text style={styles.settingCardTitle}>{t('about_data_usage', 'About Data Usage')}</Text>
             <Text style={styles.settingCardSubtitle}>
-              {downloadMB}MB Down • {uploadMB}MB Up • {wifiOnly ? 'Wi-Fi Only' : 'Wi-Fi & Cellular'}
+              Up to 100MB Down • 50MB Up • {wifiOnly ? 'Wi-Fi Only' : 'Wi-Fi & Cellular'}
             </Text>
           </View>
           <ChevronRightIcon size={18} color="#94A3B8" />
@@ -501,22 +456,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
           <ChevronRightIcon size={18} color="#94A3B8" />
         </TouchableOpacity>
 
-        {/* 4. Watch Tutorial Videos */}
-        <TouchableOpacity
-          style={styles.settingCardRow}
-          onPress={() => setActiveModal('tutorial')}
-          activeOpacity={0.75}>
-          <View style={[styles.iconBox, styles.iconBoxAmber]}>
-            <TutorialVideoIcon size={20} color="#D97706" />
-          </View>
-          <View style={styles.settingCardContent}>
-            <Text style={styles.settingCardTitle}>{t('watch_tutorials', 'Watch Tutorial Videos')}</Text>
-            <Text style={styles.settingCardSubtitle}>
-              {t('watch_tutorials_sub', 'Guides for speed, video & coverage')}
-            </Text>
-          </View>
-          <ChevronRightIcon size={18} color="#94A3B8" />
-        </TouchableOpacity>
       </View>
 
       {/* SECTION 3: ABOUT & FEEDBACK */}
@@ -534,7 +473,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
           <View style={styles.settingCardContent}>
             <Text style={styles.settingCardTitle}>{t('about_us', 'About Us')}</Text>
             <Text style={styles.settingCardSubtitle}>
-              {t('about_us_sub', 'NetSpeed Monitor & TRAI regulations')}
+              {t('about_us_sub', 'About NetSpeed Monitor')}
             </Text>
           </View>
           <ChevronRightIcon size={18} color="#94A3B8" />
@@ -649,7 +588,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
           </View>
           <View style={styles.settingCardContent}>
             <Text style={styles.settingCardTitle}>{t('add_test_label', 'Add Test Label')}</Text>
-            <Text style={styles.settingCardSubtitle}>Current: {selectedLabel}</Text>
+            <Text style={styles.settingCardSubtitle}>Current: {selectedLabel ?? 'None'}</Text>
           </View>
           <ChevronRightIcon size={18} color="#94A3B8" />
         </TouchableOpacity>
@@ -684,6 +623,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
           </Text>
         </TouchableOpacity>
         <Text style={styles.uuidHintText}>{t('tap_to_copy_uuid', 'Tap UUID to share or copy')}</Text>
+
+        {/* Company branding */}
+        <View style={styles.brandDivider} />
+        <Text style={styles.developedByText}>{t('developed_by', 'Developed by')}</Text>
+        <Image
+          source={require('../assets/splash-logo.png')}
+          style={styles.brandLogo}
+          accessibilityLabel="Hare & Turtle AI Solutions"
+        />
+        <Text style={styles.companyText}>HARE AND TURTLE AI SOLUTIONS PRIVATE LIMITED</Text>
       </View>
 
       {/* ================= MODALS ================= */}
@@ -746,7 +695,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
             <ScrollView style={styles.modalScroll} showsVerticalScrollIndicator={false}>
               <View style={styles.infoBanner}>
                 <Text style={styles.infoBannerText}>
-                  💡 Each automated test transmits small measurement chunk buffers to evaluate QoS without exhausting your cellular quota.
+                  💡 Each test measures for about 8 seconds each way over 4 connections, and stops early after 100 MB download or 50 MB upload. On fast connections this uses a lot of data: choose a longer interval or Wi-Fi Only Mode to limit mobile data use.
                 </Text>
               </View>
 
@@ -764,44 +713,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
                         intervalSec === opt.value && styles.pillBtnTextActive,
                       ]}>
                       {opt.label}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              {/* Download MB */}
-              <Text style={styles.configLabel}>DOWNLOAD TEST PAYLOAD SIZE</Text>
-              <View style={styles.pillGroup}>
-                {payloadOptions.map(mb => (
-                  <TouchableOpacity
-                    key={mb}
-                    style={[styles.pillBtn, downloadMB === mb && styles.pillBtnActive]}
-                    onPress={() => setDownloadMB(mb)}>
-                    <Text
-                      style={[
-                        styles.pillBtnText,
-                        downloadMB === mb && styles.pillBtnTextActive,
-                      ]}>
-                      {mb} MB
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              {/* Upload MB */}
-              <Text style={styles.configLabel}>UPLOAD TEST PAYLOAD SIZE</Text>
-              <View style={styles.pillGroup}>
-                {payloadOptions.slice(0, 3).map(mb => (
-                  <TouchableOpacity
-                    key={mb}
-                    style={[styles.pillBtn, uploadMB === mb && styles.pillBtnActive]}
-                    onPress={() => setUploadMB(mb)}>
-                    <Text
-                      style={[
-                        styles.pillBtnText,
-                        uploadMB === mb && styles.pillBtnTextActive,
-                      ]}>
-                      {mb} MB
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -888,38 +799,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
         </View>
       </Modal>
 
-      {/* 4. TUTORIAL VIDEOS MODAL */}
-      <Modal
-        visible={activeModal === 'tutorial'}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setActiveModal(null)}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCardLarge}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Tutorial Videos & Guides</Text>
-              <TouchableOpacity onPress={() => setActiveModal(null)} style={styles.modalCloseBtn}>
-                <CloseIcon size={18} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-            <ScrollView style={styles.modalScroll} showsVerticalScrollIndicator={false}>
-              {TUTORIAL_VIDEOS.map((vid, idx) => (
-                <View key={idx} style={styles.tutorialCard}>
-                  <View style={styles.tutorialThumb}>
-                    <Text style={styles.tutorialPlayIcon}>▶</Text>
-                    <Text style={styles.tutorialDurationBadge}>{vid.duration}</Text>
-                  </View>
-                  <View style={styles.tutorialContent}>
-                    <Text style={styles.tutorialTitle}>{vid.title}</Text>
-                    <Text style={styles.tutorialDesc}>{vid.desc}</Text>
-                  </View>
-                </View>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
       {/* 5. ABOUT US MODAL */}
       <Modal
         visible={activeModal === 'about'}
@@ -940,9 +819,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
                 Empowering consumers with objective, transparent cellular and Wi-Fi performance metrics.
               </Text>
               <View style={styles.aboutDivider} />
-              <Text style={styles.aboutHeading}>TRAI Telemetry Standards</Text>
+              <Text style={styles.aboutHeading}>How We Measure</Text>
               <Text style={styles.aboutParagraph}>
-                This application complies with QoS reporting guidelines established by the Telecom Regulatory Authority of India (TRAI), enabling consumers and regulators to identify coverage blindspots and evaluate actual QoS.
+                This application measures real network quality (download and upload speed, latency, jitter, packet loss, video and web browsing performance) using industry-standard QoS methods, helping you find coverage blindspots and see the service you actually receive.
               </Text>
               <Text style={styles.aboutHeading}>Engineered By</Text>
               <Text style={styles.aboutParagraph}>Hare and Turtle AI Technologies Pvt. Ltd.</Text>
@@ -1046,7 +925,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onConfigChanged }) =
                     key={lbl.id}
                     style={[styles.modalOptionRow, isSelected && styles.modalOptionRowSelected]}
                     onPress={() => {
-                      setSelectedLabel(lbl.id);
+                      // Tapping the current label clears it
+                      const next = isSelected ? null : lbl.id;
+                      setSelectedLabel(next);
+                      saveConfig({ testLabel: next });
                       setActiveModal(null);
                     }}
                     activeOpacity={0.7}>
@@ -1265,6 +1147,32 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: '#94A3B8',
     marginTop: 4,
+  },
+  brandDivider: {
+    width: 48,
+    height: 1,
+    backgroundColor: '#E2E8F0',
+    marginTop: 20,
+    marginBottom: 16,
+  },
+  developedByText: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: '#94A3B8',
+    marginBottom: 10,
+  },
+  brandLogo: {
+    width: 200,
+    height: 40,
+    resizeMode: 'contain',
+  },
+  companyText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#64748B',
+    letterSpacing: 0.4,
+    marginTop: 10,
+    textAlign: 'center',
   },
 
   /* Modals */

@@ -1,4 +1,10 @@
-import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import React, {
+  useState,
+  useMemo,
+  useRef,
+  useCallback,
+  useEffect,
+} from 'react';
 import {
   View,
   Text,
@@ -11,6 +17,13 @@ import {
 import { WebView } from 'react-native-webview';
 import { Sample } from '../types';
 import { getConfig } from '../config';
+import {
+  MAP_TEST_LIMIT,
+  MapBounds,
+  mapQueryParams,
+  needsMapFetch,
+  parseBounds,
+} from '../utils/mapArea';
 import {
   SearchIcon,
   ChevronDownIcon,
@@ -30,13 +43,25 @@ interface CoverageMapViewProps {
 
 type MetricType = 'Coverage' | 'Download' | 'Upload' | 'Latency';
 type TechnologyType = 'All' | '5G' | '4G' | '2G';
-type OperatorType = 'Airtel' | 'BSNL & MTNL' | 'Jio' | 'Vi' | 'WIFI';
+type OperatorType = 'All' | 'Airtel' | 'BSNL & MTNL' | 'Jio' | 'Vi' | 'WIFI';
 type DropdownType = 'metric' | 'technology' | 'operator' | null;
 type MapType = 'map' | 'satellite';
 
-const METRIC_OPTIONS: MetricType[] = ['Coverage', 'Download', 'Upload', 'Latency'];
+const METRIC_OPTIONS: MetricType[] = [
+  'Coverage',
+  'Download',
+  'Upload',
+  'Latency',
+];
 const TECH_OPTIONS: TechnologyType[] = ['All', '5G', '4G', '2G'];
-const OPERATOR_OPTIONS: OperatorType[] = ['Airtel', 'BSNL & MTNL', 'Jio', 'Vi', 'WIFI'];
+const OPERATOR_OPTIONS: OperatorType[] = [
+  'All',
+  'Airtel',
+  'BSNL & MTNL',
+  'Jio',
+  'Vi',
+  'WIFI',
+];
 
 // Common city centers for zero-latency instant jump
 const PRESET_CITIES: Record<string, { lat: number; lng: number }> = {
@@ -69,11 +94,26 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedMetric, setSelectedMetric] = useState<MetricType>('Coverage');
   const [selectedTech, setSelectedTech] = useState<TechnologyType>('All');
-  const [selectedOperator, setSelectedOperator] = useState<OperatorType>('Airtel');
+  const [selectedOperator, setSelectedOperator] = useState<OperatorType>('All');
   const [activeDropdown, setActiveDropdown] = useState<DropdownType>(null);
   const [mapType, setMapType] = useState<MapType>('map');
   const [isSearching, setIsSearching] = useState(false);
   const [crowdsourcedSamples, setCrowdsourcedSamples] = useState<any[]>([]);
+  // Area on screen: tests are loaded for this area (with a margin) instead of the newest from anywhere
+  const loadBoundsRef = useRef<MapBounds | null>(null); // visible area + margin, sent with each request
+  const lastLoadRef = useRef<{
+    key: string;
+    bounds: MapBounds;
+    complete: boolean;
+  } | null>(null);
+  const requestIdRef = useRef(0); // only the newest request may update the map
+  const crowdRef = useRef<any[]>([]); // latest server tests, used when the map page is rebuilt
+  const viewRef = useRef<{
+    forCenter: string;
+    lat: number;
+    lng: number;
+    zoom: number;
+  } | null>(null);
   const [isLiveLoading, setIsLiveLoading] = useState(false);
 
   // Fetch live crowdsourced samples from backend MySQL DB (/v1/crowdsource/map)
@@ -81,7 +121,7 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     async (
       operator: OperatorType = selectedOperator,
       tech: TechnologyType = selectedTech,
-      metric: MetricType = selectedMetric
+      metric: MetricType = selectedMetric,
     ) => {
       try {
         setIsLiveLoading(true);
@@ -95,51 +135,69 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
             ? 'wifi'
             : operator;
 
-        const params = new URLSearchParams({
-          operator: opQuery,
-          technology: tech,
-          metric: metric,
-          limit: '1000',
-        });
+        const requestId = ++requestIdRef.current;
+        const bounds = loadBoundsRef.current;
+        const params = new URLSearchParams(
+          mapQueryParams(
+            { operator: opQuery, technology: tech, metric: metric },
+            bounds,
+          ),
+        );
 
-        const res = await fetch(`${serverUrl}/v1/crowdsource/map?${params.toString()}`, {
-          headers: { Accept: 'application/json' },
-        });
+        const res = await fetch(
+          `${serverUrl}/v1/crowdsource/map?${params.toString()}`,
+          {
+            headers: { Accept: 'application/json' },
+          },
+        );
 
         if (res.ok) {
           const data = await res.json();
-          if (Array.isArray(data)) {
+          if (Array.isArray(data) && requestId === requestIdRef.current) {
+            lastLoadRef.current = bounds
+              ? {
+                  key: `${operator}|${tech}|${metric}`,
+                  bounds,
+                  complete: data.length < MAP_TEST_LIMIT,
+                }
+              : null;
             const mapped = data.map((d: any) => ({
+              id: d.id,
               lat: d.lat,
               lng: d.lng,
-              down: d.down_mbps || 0,
-              up: d.up_mbps || 0,
-              ping: d.latency_ms || 0,
-              jitter: d.jitter_ms || 0,
-              carrier: d.carrier || 'Unknown',
-              tech: d.radio || 'Mobile',
+              down: d.down_mbps ?? null,
+              up: d.up_mbps ?? null,
+              ping: d.latency_ms ?? null,
+              signal: d.signal_dbm ?? null,
+              network: d.network ?? null,
+              carrier: d.carrier ?? null,
+              tech: d.radio ?? null,
               ts: d.ts,
               rating: d.rating,
               color: d.color,
               isCrowdsourced: true,
             }));
+            crowdRef.current = mapped;
             setCrowdsourcedSamples(mapped);
 
             // Dynamically inject into WebView without reloading
             webViewRef.current?.injectJavaScript(
               `if (window.updateCrowdsourceSamples) { window.updateCrowdsourceSamples(${JSON.stringify(
-                mapped
-              )}); } true;`
+                mapped,
+              )}); } true;`,
             );
           }
         }
       } catch (err) {
-        console.warn('[CoverageMapView] Failed to fetch live crowdsourced map points:', err);
+        console.warn(
+          '[CoverageMapView] Failed to fetch live crowdsourced map points:',
+          err,
+        );
       } finally {
         setIsLiveLoading(false);
       }
     },
-    [selectedOperator, selectedTech, selectedMetric]
+    [selectedOperator, selectedTech, selectedMetric],
   );
 
   // Fetch live crowdsource points on mount
@@ -165,23 +223,69 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       samples
         .filter(s => s.lat != null && s.lng != null)
         .map(s => ({
+          id: s.id,
           lat: s.lat!,
           lng: s.lng!,
-          down: s.down_mbps || 0,
-          up: s.up_mbps || 0,
-          ping: s.latency_ms || 0,
-          jitter: s.jitter_ms || 0,
-          carrier: s.carrier || (s.network === 'wifi' ? 'WIFI' : 'Cellular'),
-          tech: s.radio || (s.network === 'wifi' ? 'WIFI' : '4G'),
+          down: s.down_mbps ?? null,
+          up: s.up_mbps ?? null,
+          ping: s.latency_ms ?? null,
+          signal: s.signal_dbm ?? null,
+          network: s.network ?? null,
+          carrier: s.carrier ?? null,
+          tech: s.radio ?? null,
           ts: s.ts,
         })),
-    [samples]
+    [samples],
   );
 
-  // Combine local device test samples with server crowdsourced test samples
-  const allSamples = useMemo(() => {
-    return [...validSamples, ...crowdsourcedSamples];
-  }, [validSamples, crowdsourcedSamples]);
+  // Tests written into the map page when it is (re)built. Server tests are read from a ref, so new
+  // ones are added to the open map (updateCrowdsourceSamples) without rebuilding it and losing the view.
+  const initialMapSamples = useMemo(() => {
+    const localIds = new Set(validSamples.map(s => s.id));
+    return [
+      ...validSamples,
+      ...crowdRef.current.filter(s => !localIds.has(s.id)),
+    ];
+  }, [validSamples]);
+
+  // The map page reports the area on screen after each pan / zoom
+  const handleMapMessage = useCallback(
+    (event: { nativeEvent: { data: string } }) => {
+      let msg: any;
+      try {
+        msg = JSON.parse(event.nativeEvent.data);
+      } catch {
+        return;
+      }
+      if (msg?.type !== 'bounds') return;
+      const visible = parseBounds(msg.visible);
+      const load = parseBounds(msg.load);
+      if (!visible || !load) return;
+      if (
+        typeof msg.lat === 'number' &&
+        typeof msg.lng === 'number' &&
+        typeof msg.zoom === 'number'
+      ) {
+        viewRef.current = {
+          forCenter: `${defaultCenter.lat},${defaultCenter.lng}`,
+          lat: msg.lat,
+          lng: msg.lng,
+          zoom: msg.zoom,
+        };
+      }
+      const key = `${selectedOperator}|${selectedTech}|${selectedMetric}`;
+      if (!needsMapFetch(lastLoadRef.current, key, visible)) return;
+      loadBoundsRef.current = load;
+      fetchCrowdsourcedData();
+    },
+    [
+      fetchCrowdsourcedData,
+      selectedOperator,
+      selectedTech,
+      selectedMetric,
+      defaultCenter,
+    ],
+  );
 
   // Handle Search Location
   const handleSearch = useCallback(async () => {
@@ -191,7 +295,9 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     // Check presets first
     if (PRESET_CITIES[query]) {
       const { lat, lng } = PRESET_CITIES[query];
-      webViewRef.current?.injectJavaScript(`window.flyToLocation(${lat}, ${lng}, 12); true;`);
+      webViewRef.current?.injectJavaScript(
+        `window.flyToLocation(${lat}, ${lng}, 12); true;`,
+      );
       return;
     }
 
@@ -202,13 +308,15 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       const serverUrl = config.serverUrl.replace(/\/+$/, '');
       const response = await fetch(
         `${serverUrl}/v1/locations/search?q=${encodeURIComponent(searchQuery)}`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json' } },
       );
       if (response.ok) {
         const results = await response.json();
         if (Array.isArray(results) && results.length > 0) {
           const { lat, lng: lon } = results[0];
-          webViewRef.current?.injectJavaScript(`window.flyToLocation(${lat}, ${lon}, 12); true;`);
+          webViewRef.current?.injectJavaScript(
+            `window.flyToLocation(${lat}, ${lon}, 12); true;`,
+          );
           return;
         }
       }
@@ -219,19 +327,21 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     try {
       const response = await fetch(
         `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-          searchQuery
+          searchQuery,
         )}&countrycodes=in&limit=1`,
         {
           headers: {
             'User-Agent': 'TraiNetSpeedcheckApp/1.0',
           },
-        }
+        },
       );
       const data = await response.json();
       if (data && data.length > 0) {
         const lat = parseFloat(data[0].lat);
         const lon = parseFloat(data[0].lon);
-        webViewRef.current?.injectJavaScript(`window.flyToLocation(${lat}, ${lon}, 12); true;`);
+        webViewRef.current?.injectJavaScript(
+          `window.flyToLocation(${lat}, ${lon}, 12); true;`,
+        );
       }
     } catch {
       // ignore
@@ -249,7 +359,7 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
   // Handle Map Controls
   const handleRecenter = () => {
     webViewRef.current?.injectJavaScript(
-      `window.flyToLocation(${defaultCenter.lat}, ${defaultCenter.lng}, 12); true;`
+      `window.flyToLocation(${defaultCenter.lat}, ${defaultCenter.lng}, 12); true;`,
     );
     fetchCrowdsourcedData();
     if (onRefresh) onRefresh();
@@ -281,7 +391,7 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     }
 
     webViewRef.current?.injectJavaScript(
-      `window.updateFilters('${newOp}', '${newTech}', '${newMetric}'); true;`
+      `window.updateFilters('${newOp}', '${newTech}', '${newMetric}'); true;`,
     );
     fetchCrowdsourcedData(newOp, newTech, newMetric);
     setActiveDropdown(null);
@@ -385,10 +495,27 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       color: #0284C7 !important;
       text-decoration: none !important;
     }
+    .badge-none { background: #F1F5F9; color: #64748B; }
+    #no-data {
+      display: none;
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      z-index: 500;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.95);
+      color: #334155;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: center;
+    }
   </style>
 </head>
 <body>
   <div id="map"></div>
+  <div id="no-data">No tests recorded for this selection yet. Coverage appears here as real tests are run.</div>
 
   <script>
     var centerLat = ${defaultCenter.lat};
@@ -396,7 +523,7 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     var currentOperator = '${selectedOperator}';
     var currentTech = '${selectedTech}';
     var currentMetric = '${selectedMetric}';
-    var userSamples = ${JSON.stringify(allSamples)};
+    var userSamples = ${JSON.stringify(initialMapSamples)};
 
     // Initialize Leaflet Map
     var map = L.map('map', {
@@ -404,7 +531,31 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       attributionControl: true,
       minZoom: 4,
       maxZoom: 18
-    }).setView([centerLat, centerLng], 11);
+    }).setView(${
+      viewRef.current &&
+      viewRef.current.forCenter === `${defaultCenter.lat},${defaultCenter.lng}`
+        ? `[${viewRef.current.lat}, ${viewRef.current.lng}], ${viewRef.current.zoom}`
+        : '[centerLat, centerLng], 11'
+    });
+
+    // Tell the app which area is on screen, so it loads the tests for that area (plus a margin)
+    var boundsTimer = null;
+    function reportBounds() {
+      if (!window.ReactNativeWebView) return;
+      clearTimeout(boundsTimer);
+      boundsTimer = setTimeout(function() {
+        var b = map.getBounds();
+        var p = b.pad(0.5);
+        var c = map.getCenter();
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'bounds',
+          visible: { minLat: b.getSouth(), maxLat: b.getNorth(), minLng: b.getWest(), maxLng: b.getEast() },
+          load: { minLat: p.getSouth(), maxLat: p.getNorth(), minLng: p.getWest(), maxLng: p.getEast() },
+          lat: c.lat, lng: c.lng, zoom: map.getZoom()
+        }));
+      }, 400);
+    }
+    map.on('moveend', reportBounds);
 
     // Tile layers (Light Theme: Esri World Street Map - Completely free, no API key needed)
     var lightLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
@@ -433,7 +584,6 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       map.flyTo([lat, lng], zoom || 11, { duration: 1.2 });
       centerLat = lat;
       centerLng = lng;
-      renderHexagons();
     };
 
     // Hexagon Layer Group
@@ -460,191 +610,159 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       return coords;
     }
 
-    // Seeded pseudo-random generator for consistent regional simulation
-    function pseudoRandom(seed) {
-      var x = Math.sin(seed++) * 10000;
-      return x - Math.floor(x);
+    var COLOR_NONE = '#94A3B8';
+
+    // Crowdsourced points are already filtered by the server; this device's own tests are filtered here
+    function matchesFilters(s) {
+      if (s.isCrowdsourced) return true;
+      var carrier = (s.carrier || '').toLowerCase();
+      if (currentOperator === 'WIFI') {
+        if (s.network !== 'wifi') return false;
+      } else if (currentOperator === 'BSNL & MTNL') {
+        if (carrier.indexOf('bsnl') < 0 && carrier.indexOf('mtnl') < 0) return false;
+      } else if (currentOperator !== 'All') {
+        if (carrier.indexOf(currentOperator.toLowerCase()) < 0) return false;
+      }
+      if (currentTech !== 'All' && (s.tech || '').indexOf(currentTech) < 0) return false;
+      return true;
     }
 
-    // Realistic Connected Hexagonal Grid Generator
+    function metricValue(s) {
+      if (currentMetric === 'Download') return s.down;
+      if (currentMetric === 'Upload') return s.up;
+      if (currentMetric === 'Latency') return s.ping;
+      return s.signal;
+    }
+
+    // 3 = Excellent ... 0 = Poor, null = this test did not measure the metric
+    function scoreOf(s) {
+      var v = metricValue(s);
+      if (v == null) return null;
+      var limits;
+      if (currentMetric === 'Latency') {
+        return v < 25 ? 3 : v < 50 ? 2 : v < 100 ? 1 : 0;
+      } else if (currentMetric === 'Download') {
+        limits = [50, 25, 10];
+      } else if (currentMetric === 'Upload') {
+        limits = [20, 10, 5];
+      } else {
+        // Wi-Fi RSSI and cellular signal use different scales
+        limits = s.network === 'wifi' ? [-55, -67, -75] : [-85, -95, -105];
+      }
+      return v >= limits[0] ? 3 : v >= limits[1] ? 2 : v >= limits[2] ? 1 : 0;
+    }
+
+    function ratingOf(score) {
+      if (score == null) return { rating: 'No signal data', color: COLOR_NONE, badge: 'badge-none' };
+      if (score >= 2.5) return { rating: 'Excellent', color: COLOR_EXCELLENT, badge: 'badge-excellent' };
+      if (score >= 1.5) return { rating: 'Better', color: COLOR_BETTER, badge: 'badge-better' };
+      if (score >= 0.5) return { rating: 'Good', color: COLOR_GOOD, badge: 'badge-good' };
+      return { rating: 'Poor', color: COLOR_POOR, badge: 'badge-poor' };
+    }
+
+    // Coverage shows every real test (a test without dBm is still real service data);
+    // a speed metric only shows tests that measured that speed.
+    function visibleSamples() {
+      return userSamples.filter(function(s) {
+        return matchesFilters(s) && (currentMetric === 'Coverage' || metricValue(s) != null);
+      });
+    }
+
+    function average(list, field, digits) {
+      var nums = list.map(function(s) { return s[field]; }).filter(function(v) { return v != null; });
+      if (nums.length === 0) return '--';
+      var sum = nums.reduce(function(a, b) { return a + b; }, 0);
+      return (sum / nums.length).toFixed(digits);
+    }
+
+    function popupRow(label, value) {
+      return '<div class="popup-row"><span>' + label + '</span><span class="popup-val">' + value + '</span></div>';
+    }
+
+    // One hexagon per area that has real tests. Areas without tests stay empty.
     function renderHexagons() {
       hexagonLayerGroup.clearLayers();
 
       var r = 0.015; // hexagon radius ~1.5km
       var deltaLat = 1.5 * r;
-      var latScale = Math.cos(centerLat * Math.PI / 180);
-      var deltaLng = Math.sqrt(3) * r / latScale;
+      var cells = {};
+      var visible = visibleSamples();
 
-      // Hexagonal cluster shape bounds around center
-      var rows = 12;
-      var cols = 12;
+      visible.forEach(function(s) {
+        var row = Math.round(s.lat / deltaLat);
+        var hLat = row * deltaLat;
+        var deltaLng = Math.sqrt(3) * r / Math.cos(hLat * Math.PI / 180);
+        var colOffset = (Math.abs(row) % 2 === 1) ? (deltaLng / 2) : 0;
+        var col = Math.round((s.lng - colOffset) / deltaLng);
+        var key = row + '_' + col;
+        if (!cells[key]) cells[key] = { lat: hLat, lng: col * deltaLng + colOffset, samples: [] };
+        cells[key].samples.push(s);
+      });
 
-      for (var row = -Math.floor(rows / 2); row <= Math.floor(rows / 2); row++) {
-        for (var col = -Math.floor(cols / 2); col <= Math.floor(cols / 2); col++) {
-          var dist = Math.sqrt(row * row + col * col);
-          // Realistic clustered shape (like in user screenshot)
-          var jitterShape = pseudoRandom(row * 31 + col * 17);
-          if (dist > 5.5 + jitterShape * 1.5) continue;
+      document.getElementById('no-data').style.display = visible.length === 0 ? 'block' : 'none';
 
-          // Some scattered suburban outliers as in screenshot
-          if (dist > 3.8 && jitterShape < 0.35) continue;
+      Object.keys(cells).forEach(function(key) {
+        var cell = cells[key];
+        var scores = cell.samples.map(scoreOf).filter(function(v) { return v != null; });
+        var meanScore = scores.length === 0 ? null : scores.reduce(function(a, b) { return a + b; }, 0) / scores.length;
+        var result = ratingOf(meanScore);
 
-          var hLat = centerLat + row * deltaLat;
-          var colOffset = (Math.abs(row) % 2 === 1) ? (deltaLng / 2) : 0;
-          var hLng = centerLng + col * deltaLng + colOffset;
+        var polygon = L.polygon(getHexagonVertices(cell.lat, cell.lng, r), {
+          color: '#FFFFFF',
+          weight: 1.5,
+          opacity: 0.95,
+          fillColor: result.color,
+          fillOpacity: 0.72,
+          smoothFactor: 1
+        });
 
-          var cellSeed = Math.abs(Math.sin(hLat * 12.9898 + hLng * 78.233)) * 43758.5453;
-          var randVal = cellSeed - Math.floor(cellSeed);
+        var hasCrowd = cell.samples.some(function(s) { return s.isCrowdsourced; });
+        var popupContent =
+          '<div class="popup-container">' +
+            '<div class="popup-header">' +
+              '<span class="popup-title">' + currentOperator + ' Coverage</span>' +
+              '<span class="popup-badge ' + result.badge + '">' + result.rating + '</span>' +
+            '</div>' +
+            popupRow('Avg Signal:', average(cell.samples, 'signal', 0) + ' dBm') +
+            popupRow('Avg Download:', average(cell.samples, 'down', 1) + ' Mbps') +
+            popupRow('Avg Upload:', average(cell.samples, 'up', 1) + ' Mbps') +
+            popupRow('Avg Latency:', average(cell.samples, 'ping', 0) + ' ms') +
+            popupRow('Tests here:', cell.samples.length) +
+            '<div class="popup-op"><span>&#9679;</span> ' + (hasCrowd ? 'Crowdsourced tests' : 'My tests') + '</div>' +
+          '</div>';
 
-          // Operator profile adjustments
-          var opFactor = 0;
-          if (currentOperator === 'Airtel') opFactor = 0.15;
-          else if (currentOperator === 'Jio') opFactor = 0.2;
-          else if (currentOperator === 'Vi') opFactor = -0.05;
-          else if (currentOperator === 'BSNL & MTNL') opFactor = -0.25;
-          else if (currentOperator === 'WIFI') opFactor = (dist < 2.5 ? 0.3 : -0.5);
-
-          // Tech profile adjustments
-          var techFactor = 0;
-          if (currentTech === '5G') techFactor = (dist < 3.2 ? 0.35 : -0.3);
-          else if (currentTech === '4G') techFactor = 0.1;
-          else if (currentTech === '2G') techFactor = -0.3;
-
-          // Urban center score (center has better coverage)
-          var centerScore = 1 - (dist / 6.0);
-          var totalScore = centerScore * 0.5 + randVal * 0.35 + opFactor + techFactor;
-
-          var rating = 'Good';
-          var color = COLOR_GOOD;
-          var badgeClass = 'badge-good';
-          var speedDown = 22.4;
-          var speedUp = 8.5;
-          var latency = 38;
-
-          if (totalScore >= 0.72) {
-            rating = 'Excellent';
-            color = COLOR_EXCELLENT;
-            badgeClass = 'badge-excellent';
-            speedDown = Math.round((65 + randVal * 85) * 10) / 10;
-            speedUp = Math.round((20 + randVal * 30) * 10) / 10;
-            latency = Math.round(14 + randVal * 12);
-          } else if (totalScore >= 0.50) {
-            rating = 'Better';
-            color = COLOR_BETTER;
-            badgeClass = 'badge-better';
-            speedDown = Math.round((35 + randVal * 30) * 10) / 10;
-            speedUp = Math.round((12 + randVal * 12) * 10) / 10;
-            latency = Math.round(24 + randVal * 16);
-          } else if (totalScore >= 0.28) {
-            rating = 'Good';
-            color = COLOR_GOOD;
-            badgeClass = 'badge-good';
-            speedDown = Math.round((14 + randVal * 20) * 10) / 10;
-            speedUp = Math.round((4 + randVal * 8) * 10) / 10;
-            latency = Math.round(40 + randVal * 25);
-          } else {
-            rating = 'Poor';
-            color = COLOR_POOR;
-            badgeClass = 'badge-poor';
-            speedDown = Math.round((2 + randVal * 8) * 10) / 10;
-            speedUp = Math.round((0.8 + randVal * 3) * 10) / 10;
-            latency = Math.round(75 + randVal * 45);
-          }
-
-          // Check if any real user sample falls in this hexagon
-          var matchingSample = userSamples.find(function(s) {
-            var dLat = Math.abs(s.lat - hLat);
-            var dLng = Math.abs(s.lng - hLng);
-            return dLat < r && dLng < r;
-          });
-
-          if (matchingSample) {
-            speedDown = Math.round(matchingSample.down * 10) / 10;
-            speedUp = Math.round(matchingSample.up * 10) / 10;
-            latency = Math.round(matchingSample.ping);
-            if (currentMetric === 'Latency') {
-              if (latency < 25) { rating = 'Excellent'; color = COLOR_EXCELLENT; badgeClass = 'badge-excellent'; }
-              else if (latency < 50) { rating = 'Better'; color = COLOR_BETTER; badgeClass = 'badge-better'; }
-              else if (latency < 100) { rating = 'Good'; color = COLOR_GOOD; badgeClass = 'badge-good'; }
-              else { rating = 'Poor'; color = COLOR_POOR; badgeClass = 'badge-poor'; }
-            } else if (currentMetric === 'Upload') {
-              if (speedUp >= 20) { rating = 'Excellent'; color = COLOR_EXCELLENT; badgeClass = 'badge-excellent'; }
-              else if (speedUp >= 10) { rating = 'Better'; color = COLOR_BETTER; badgeClass = 'badge-better'; }
-              else if (speedUp >= 5) { rating = 'Good'; color = COLOR_GOOD; badgeClass = 'badge-good'; }
-              else { rating = 'Poor'; color = COLOR_POOR; badgeClass = 'badge-poor'; }
-            } else {
-              if (speedDown >= 50) { rating = 'Excellent'; color = COLOR_EXCELLENT; badgeClass = 'badge-excellent'; }
-              else if (speedDown >= 25) { rating = 'Better'; color = COLOR_BETTER; badgeClass = 'badge-better'; }
-              else if (speedDown >= 10) { rating = 'Good'; color = COLOR_GOOD; badgeClass = 'badge-good'; }
-              else { rating = 'Poor'; color = COLOR_POOR; badgeClass = 'badge-poor'; }
-            }
-          }
-
-          var hexCoords = getHexagonVertices(hLat, hLng, r);
-
-          var polygon = L.polygon(hexCoords, {
-            color: '#FFFFFF',
-            weight: 1.5,
-            opacity: 0.95,
-            fillColor: color,
-            fillOpacity: 0.72,
-            smoothFactor: 1
-          });
-
-          var techLabel = currentTech === 'All' ? '5G / 4G' : currentTech;
-          var isCloudData = matchingSample && matchingSample.isCrowdsourced;
-          var sourceBadge = isCloudData
-            ? 'Live TRAI Crowdsourced'
-            : (matchingSample ? 'My Measured Test' : currentOperator + ' Verified Grid');
-          var popupContent =
-            '<div class="popup-container">' +
-              '<div class="popup-header">' +
-                '<span class="popup-title">' + currentOperator + ' Coverage</span>' +
-                '<span class="popup-badge ' + badgeClass + '">' + rating + '</span>' +
-              '</div>' +
-              '<div class="popup-row"><span>Download:</span><span class="popup-val" style="color:' + color + ';">' + speedDown + ' Mbps</span></div>' +
-              '<div class="popup-row"><span>Upload:</span><span class="popup-val">' + speedUp + ' Mbps</span></div>' +
-              '<div class="popup-row"><span>Latency:</span><span class="popup-val">' + latency + ' ms</span></div>' +
-              '<div class="popup-row"><span>Technology:</span><span class="popup-val">' + techLabel + '</span></div>' +
-              '<div class="popup-op">' +
-                '<span>&#9679;</span> ' + sourceBadge +
-              '</div>' +
-            '</div>';
-
-          polygon.bindPopup(popupContent, { maxWidth: 240, closeButton: false });
-          hexagonLayerGroup.addLayer(polygon);
-        }
-      }
+        polygon.bindPopup(popupContent, { maxWidth: 240, closeButton: false });
+        hexagonLayerGroup.addLayer(polygon);
+      });
     }
 
-    // Render user sample markers (glowing pinpoint markers)
+    // Render each real test as a pinpoint marker
     function renderUserSamplePins() {
       sampleMarkerGroup.clearLayers();
-      userSamples.forEach(function(s) {
-        var pColor = COLOR_EXCELLENT;
-        if (s.down < 10) pColor = COLOR_POOR;
-        else if (s.down < 25) pColor = COLOR_GOOD;
-        else if (s.down < 50) pColor = COLOR_BETTER;
+      visibleSamples().forEach(function(s) {
+        var result = ratingOf(scoreOf(s));
 
         var circle = L.circleMarker([s.lat, s.lng], {
           radius: 6,
-          fillColor: pColor,
+          fillColor: result.color,
           color: '#FFFFFF',
           weight: 2,
           opacity: 1,
           fillOpacity: 1
         });
 
+        var fmt = function(v, digits, unit) { return v == null ? '--' : v.toFixed(digits) + unit; };
         var pop =
           '<div class="popup-container">' +
             '<div class="popup-header">' +
-              '<span class="popup-title">My Measured Test</span>' +
-              '<span class="popup-badge badge-better">' + s.down.toFixed(1) + 'M</span>' +
+              '<span class="popup-title">' + (s.isCrowdsourced ? 'Crowdsourced Test' : 'My Test') + '</span>' +
+              '<span class="popup-badge ' + result.badge + '">' + result.rating + '</span>' +
             '</div>' +
-            '<div class="popup-row"><span>Download:</span><span class="popup-val">' + s.down.toFixed(1) + ' Mbps</span></div>' +
-            '<div class="popup-row"><span>Upload:</span><span class="popup-val">' + s.up.toFixed(1) + ' Mbps</span></div>' +
-            '<div class="popup-row"><span>Ping:</span><span class="popup-val">' + Math.round(s.ping) + ' ms</span></div>' +
-            '<div class="popup-row"><span>Carrier:</span><span class="popup-val">' + s.carrier + '</span></div>' +
+            popupRow('Signal:', fmt(s.signal, 0, ' dBm')) +
+            popupRow('Download:', fmt(s.down, 1, ' Mbps')) +
+            popupRow('Upload:', fmt(s.up, 1, ' Mbps')) +
+            popupRow('Ping:', fmt(s.ping, 0, ' ms')) +
+            popupRow('Carrier:', s.carrier || '--') +
           '</div>';
 
         circle.bindPopup(pop, { closeButton: false });
@@ -656,7 +774,9 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
     window.updateCrowdsourceSamples = function(newSamples) {
       if (Array.isArray(newSamples)) {
         var localPersonal = userSamples.filter(function(s) { return !s.isCrowdsourced; });
-        userSamples = localPersonal.concat(newSamples);
+        var localIds = {};
+        localPersonal.forEach(function(s) { localIds[s.id] = true; });
+        userSamples = localPersonal.concat(newSamples.filter(function(s) { return !localIds[s.id]; }));
         renderHexagons();
         renderUserSamplePins();
       }
@@ -668,16 +788,24 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
       currentTech = tech;
       currentMetric = metric;
       renderHexagons();
+      renderUserSamplePins();
     };
 
     // Initial render
     renderHexagons();
     renderUserSamplePins();
+    reportBounds();
   </script>
 </body>
 </html>
     `;
-  }, [defaultCenter, selectedOperator, selectedTech, selectedMetric, allSamples]);
+  }, [
+    defaultCenter,
+    selectedOperator,
+    selectedTech,
+    selectedMetric,
+    initialMapSamples,
+  ]);
 
   return (
     <View style={styles.container}>
@@ -713,7 +841,8 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
         ) : searchQuery.length > 0 ? (
           <TouchableOpacity
             onPress={() => setSearchQuery('')}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
             <CloseIcon size={16} color="#64748B" />
           </TouchableOpacity>
         ) : null}
@@ -725,9 +854,15 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
         <View style={styles.filterCol}>
           <Text style={styles.filterLabel}>Metric</Text>
           <TouchableOpacity
-            style={[styles.filterPill, activeDropdown === 'metric' && styles.filterPillActive]}
-            onPress={() => setActiveDropdown(activeDropdown === 'metric' ? null : 'metric')}
-            activeOpacity={0.8}>
+            style={[
+              styles.filterPill,
+              activeDropdown === 'metric' && styles.filterPillActive,
+            ]}
+            onPress={() =>
+              setActiveDropdown(activeDropdown === 'metric' ? null : 'metric')
+            }
+            activeOpacity={0.8}
+          >
             <Text style={styles.filterPillText} numberOfLines={1}>
               {selectedMetric}
             </Text>
@@ -743,9 +878,17 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
         <View style={styles.filterCol}>
           <Text style={styles.filterLabel}>Technology</Text>
           <TouchableOpacity
-            style={[styles.filterPill, activeDropdown === 'technology' && styles.filterPillActive]}
-            onPress={() => setActiveDropdown(activeDropdown === 'technology' ? null : 'technology')}
-            activeOpacity={0.8}>
+            style={[
+              styles.filterPill,
+              activeDropdown === 'technology' && styles.filterPillActive,
+            ]}
+            onPress={() =>
+              setActiveDropdown(
+                activeDropdown === 'technology' ? null : 'technology',
+              )
+            }
+            activeOpacity={0.8}
+          >
             <Text style={styles.filterPillText} numberOfLines={1}>
               {selectedTech}
             </Text>
@@ -761,9 +904,17 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
         <View style={styles.filterCol}>
           <Text style={styles.filterLabel}>Operator</Text>
           <TouchableOpacity
-            style={[styles.filterPill, activeDropdown === 'operator' && styles.filterPillActive]}
-            onPress={() => setActiveDropdown(activeDropdown === 'operator' ? null : 'operator')}
-            activeOpacity={0.8}>
+            style={[
+              styles.filterPill,
+              activeDropdown === 'operator' && styles.filterPillActive,
+            ]}
+            onPress={() =>
+              setActiveDropdown(
+                activeDropdown === 'operator' ? null : 'operator',
+              )
+            }
+            activeOpacity={0.8}
+          >
             <Text style={styles.filterPillText} numberOfLines={1}>
               {selectedOperator}
             </Text>
@@ -786,10 +937,13 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
           startInLoadingState
           javaScriptEnabled
           domStorageEnabled
+          onMessage={handleMapMessage}
           renderLoading={() => (
             <View style={styles.loadingContainer}>
               <ActivityIndicator size="large" color="#00A389" />
-              <Text style={styles.loadingText}>Rendering Coverage Heatmap...</Text>
+              <Text style={styles.loadingText}>
+                Rendering Coverage Heatmap...
+              </Text>
             </View>
           )}
         />
@@ -797,19 +951,36 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
         {/* Map Type Segmented Control (Top-Left on Map: [ Map | Satellite ]) */}
         <View style={styles.mapTypeControl}>
           <TouchableOpacity
-            style={[styles.mapTypeBtn, mapType === 'map' && styles.mapTypeBtnActive]}
+            style={[
+              styles.mapTypeBtn,
+              mapType === 'map' && styles.mapTypeBtnActive,
+            ]}
             onPress={() => handleToggleMapType('map')}
-            activeOpacity={0.8}>
-            <Text style={[styles.mapTypeText, mapType === 'map' && styles.mapTypeTextActive]}>
+            activeOpacity={0.8}
+          >
+            <Text
+              style={[
+                styles.mapTypeText,
+                mapType === 'map' && styles.mapTypeTextActive,
+              ]}
+            >
               Map
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.mapTypeBtn, mapType === 'satellite' && styles.mapTypeBtnActive]}
+            style={[
+              styles.mapTypeBtn,
+              mapType === 'satellite' && styles.mapTypeBtnActive,
+            ]}
             onPress={() => handleToggleMapType('satellite')}
-            activeOpacity={0.8}>
+            activeOpacity={0.8}
+          >
             <Text
-              style={[styles.mapTypeText, mapType === 'satellite' && styles.mapTypeTextActive]}>
+              style={[
+                styles.mapTypeText,
+                mapType === 'satellite' && styles.mapTypeTextActive,
+              ]}
+            >
               Satellite
             </Text>
           </TouchableOpacity>
@@ -821,19 +992,28 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
           <TouchableOpacity
             style={styles.controlCircleBtn}
             onPress={handleRecenter}
-            activeOpacity={0.8}>
+            activeOpacity={0.8}
+          >
             <CrosshairIcon size={20} color="#0F172A" />
           </TouchableOpacity>
 
           {/* Zoom Buttons Stack */}
           <View style={styles.zoomStackContainer}>
-            <TouchableOpacity style={styles.zoomBtn} onPress={handleZoomIn} activeOpacity={0.7}>
+            <TouchableOpacity
+              style={styles.zoomBtn}
+              onPress={handleZoomIn}
+              activeOpacity={0.7}
+            >
               <PlusIcon size={16} color="#0F172A" />
             </TouchableOpacity>
             <View style={styles.zoomDivider}>
               <View style={styles.zoomDot} />
             </View>
-            <TouchableOpacity style={styles.zoomBtn} onPress={handleZoomOut} activeOpacity={0.7}>
+            <TouchableOpacity
+              style={styles.zoomBtn}
+              onPress={handleZoomOut}
+              activeOpacity={0.7}
+            >
               <MinusIcon size={16} color="#0F172A" />
             </TouchableOpacity>
           </View>
@@ -861,6 +1041,11 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
           <Text style={styles.legendPillText}>Poor</Text>
           <View style={[styles.legendDot, styles.dotPoor]} />
         </View>
+
+        <View style={styles.legendPill}>
+          <Text style={styles.legendPillText}>No dBm</Text>
+          <View style={[styles.legendDot, styles.dotNone]} />
+        </View>
       </View>
 
       {/* 6. Floating Dropdown Modals (Aligned below respective filter pill) */}
@@ -874,7 +1059,8 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
                   activeDropdown === 'metric' && styles.dropdownCardLeft,
                   activeDropdown === 'technology' && styles.dropdownCardCenter,
                   activeDropdown === 'operator' && styles.dropdownCardRight,
-                ]}>
+                ]}
+              >
                 {activeDropdown === 'metric' &&
                   METRIC_OPTIONS.map(opt => {
                     const isSelected = selectedMetric === opt;
@@ -883,19 +1069,24 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
                         key={opt}
                         style={styles.dropdownItemRow}
                         onPress={() => handleSelectOption('metric', opt)}
-                        activeOpacity={0.7}>
+                        activeOpacity={0.7}
+                      >
                         <View
                           style={[
                             styles.checkboxBox,
                             isSelected && styles.checkboxBoxSelected,
-                          ]}>
-                          {isSelected && <View style={styles.checkboxInnerCheck} />}
+                          ]}
+                        >
+                          {isSelected && (
+                            <View style={styles.checkboxInnerCheck} />
+                          )}
                         </View>
                         <Text
                           style={[
                             styles.dropdownItemText,
                             isSelected && styles.dropdownItemTextSelected,
-                          ]}>
+                          ]}
+                        >
                           {opt}
                         </Text>
                       </TouchableOpacity>
@@ -910,19 +1101,24 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
                         key={opt}
                         style={styles.dropdownItemRow}
                         onPress={() => handleSelectOption('technology', opt)}
-                        activeOpacity={0.7}>
+                        activeOpacity={0.7}
+                      >
                         <View
                           style={[
                             styles.checkboxBox,
                             isSelected && styles.checkboxBoxSelected,
-                          ]}>
-                          {isSelected && <View style={styles.checkboxInnerCheck} />}
+                          ]}
+                        >
+                          {isSelected && (
+                            <View style={styles.checkboxInnerCheck} />
+                          )}
                         </View>
                         <Text
                           style={[
                             styles.dropdownItemText,
                             isSelected && styles.dropdownItemTextSelected,
-                          ]}>
+                          ]}
+                        >
                           {opt}
                         </Text>
                       </TouchableOpacity>
@@ -937,19 +1133,24 @@ export const CoverageMapView: React.FC<CoverageMapViewProps> = ({
                         key={opt}
                         style={styles.dropdownItemRow}
                         onPress={() => handleSelectOption('operator', opt)}
-                        activeOpacity={0.7}>
+                        activeOpacity={0.7}
+                      >
                         <View
                           style={[
                             styles.checkboxBox,
                             isSelected && styles.checkboxBoxSelected,
-                          ]}>
-                          {isSelected && <View style={styles.checkboxInnerCheck} />}
+                          ]}
+                        >
+                          {isSelected && (
+                            <View style={styles.checkboxInnerCheck} />
+                          )}
                         </View>
                         <Text
                           style={[
                             styles.dropdownItemText,
                             isSelected && styles.dropdownItemTextSelected,
-                          ]}>
+                          ]}
+                        >
                           {opt}
                         </Text>
                       </TouchableOpacity>
@@ -1239,6 +1440,9 @@ const styles = StyleSheet.create({
   },
   dotPoor: {
     backgroundColor: '#EF4444',
+  },
+  dotNone: {
+    backgroundColor: '#94A3B8',
   },
   dropdownOverlay: {
     ...StyleSheet.absoluteFill,

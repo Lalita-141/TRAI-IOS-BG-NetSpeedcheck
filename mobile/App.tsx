@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   SafeAreaView,
   Image,
+  AppState,
 } from 'react-native';
 import { AppConfig, Sample } from './src/types';
 import { getConfig } from './src/config';
@@ -16,11 +17,15 @@ import { monitorService, MonitorStatus } from './src/services/monitorService';
 import { uploader } from './src/services/uploader';
 import { sampleStore } from './src/services/sampleStore';
 import { locationService } from './src/services/locationService';
+import { requestLocationOnLaunch } from './src/services/locationPermission';
+import { scheduledTestService } from './src/services/scheduledTestService';
+import { continuousTestService } from './src/services/continuousTestService';
 
 import { SpeedDashboardView } from './src/components/SpeedDashboardView';
 import { CoverageMapView } from './src/components/CoverageMapView';
 import { HistoryView } from './src/components/HistoryView';
 import { SettingsView } from './src/components/SettingsView';
+import { SplashScreen } from './src/components/SplashScreen';
 import {
   CloudCheckIcon,
   CloudUploadIcon,
@@ -53,12 +58,8 @@ function AppContent() {
   const [isFullScreenTest, setIsFullScreenTest] = useState(false);
   const [hideTopBarOnly, setHideTopBarOnly] = useState(false);
 
-  const loadData = useCallback(async () => {
-    const cfg = await getConfig();
-    setConfig(cfg);
-    if (cfg.maxHistoryLimit) {
-      sampleStore.setMaxHistoryLimit(cfg.maxHistoryLimit);
-    }
+  // Re-reads history (pending + cached server history) from the local store only
+  const refreshLocalHistory = useCallback(async () => {
     const history = await sampleStore.getHistory(0);
     setSamplesHistory(history);
     const pending = await sampleStore.getPendingCount();
@@ -69,40 +70,85 @@ function AppContent() {
     }));
   }, []);
 
+  // Online: fetch this device's history from the server into the offline cache.
+  // Offline: fails quietly and the cached history stays on screen.
+  const syncHistory = useCallback(
+    async (force: boolean = false) => {
+      if (AppState.currentState !== 'active') return;
+      const res = await uploader.syncHistoryFromServer(force);
+      if (res.success && !res.skipped) {
+        await refreshLocalHistory();
+      }
+    },
+    [refreshLocalHistory]
+  );
+
+  const loadData = useCallback(async () => {
+    const cfg = await getConfig();
+    setConfig(cfg);
+    if (cfg.maxHistoryLimit) {
+      sampleStore.setMaxHistoryLimit(cfg.maxHistoryLimit);
+    }
+    // Show cached history instantly, then refresh from server in the background
+    await refreshLocalHistory();
+    syncHistory().catch(() => {});
+  }, [refreshLocalHistory, syncHistory]);
+
   useEffect(() => {
     loadData();
 
-    // Acquire current GPS location for Map centering
-    locationService.getCurrentLocation().then(loc => {
-      if (loc.lat && loc.lng) {
-        setCurrentLoc({ lat: loc.lat, lng: loc.lng });
-      }
-    });
+    // Ask for location ("while using", then "always"), then get GPS location for Map centering
+    requestLocationOnLaunch()
+      .catch(() => {})
+      .then(() => locationService.getCurrentLocation())
+      .then(loc => {
+        if (loc.lat && loc.lng) {
+          setCurrentLoc({ lat: loc.lat, lng: loc.lng });
+        }
+      });
 
     // Check remote configuration from server
     uploader.fetchRemoteConfig().catch(() => {});
 
+    // Restore saved schedule and start checking for due scheduled tests
+    scheduledTestService.init().catch(() => {});
+
+    // Resume a continuous session that was interrupted by the app being killed
+    continuousTestService.restore().catch(() => {});
+
     // Subscribe to monitor service updates
     const unsubscribe = monitorService.subscribe(newStatus => {
       setStatus(newStatus);
-      if (newStatus.lastSample) {
+      // History list is only re-read while visible; it is reloaded on foreground anyway
+      if (newStatus.lastSample && AppState.currentState === 'active') {
         sampleStore.getHistory(0).then(setSamplesHistory);
+      }
+    });
+
+    // Back in foreground: show local changes, then pull fresh history (includes native background tests)
+    const appStateSub = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        refreshLocalHistory()
+          .then(() => syncHistory())
+          .catch(() => {});
       }
     });
 
     return () => {
       unsubscribe();
+      appStateSub.remove();
     };
-  }, [loadData]);
+  }, [loadData, refreshLocalHistory, syncHistory]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
       await loadData();
+      await syncHistory(true);
     } finally {
       setRefreshing(false);
     }
-  }, [loadData]);
+  }, [loadData, syncHistory]);
 
   const handleToggleMonitoring = async () => {
     if (status.isRunning) {
@@ -321,6 +367,7 @@ export default function App() {
   return (
     <LanguageProvider>
       <AppContent />
+      <SplashScreen />
     </LanguageProvider>
   );
 }

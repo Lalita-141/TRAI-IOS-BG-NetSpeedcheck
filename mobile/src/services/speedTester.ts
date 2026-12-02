@@ -1,6 +1,7 @@
 import { NativeModules } from 'react-native';
 import NetInfo, { NetInfoStateType } from '@react-native-community/netinfo';
 import { AppConfig, SpeedTestProgress } from '../types';
+import { measureThroughput } from './throughput';
 
 export interface SpeedResult {
   latency: number | null;
@@ -11,6 +12,52 @@ export interface SpeedResult {
   networkType: string;
   radioTech: string | null;
   carrier: string | null;
+  signal: SignalInfo;
+}
+
+// Field names match Sample so they can be spread into it
+export interface SignalInfo {
+  signal_dbm: number | null;
+  signal_quality: string | null;
+  cell_tower: string | null;
+  frequency_band: string | null;
+}
+
+export const NO_SIGNAL: SignalInfo = {
+  signal_dbm: null,
+  signal_quality: null,
+  cell_tower: null,
+  frequency_band: null,
+};
+
+/** Rating of a measured signal. Same thresholds as the server's map. */
+export function rateSignal(dbm: number, network: string | null): string {
+  const [excellent, better, good] = network === 'wifi' ? [-55, -67, -75] : [-85, -95, -105];
+  if (dbm >= excellent) return 'Excellent';
+  if (dbm >= better) return 'Better';
+  if (dbm >= good) return 'Good';
+  return 'Poor';
+}
+
+function toSignalInfo(info: any, network: string): SignalInfo {
+  const dbm = typeof info?.signalDbm === 'number' ? info.signalDbm : null;
+  return {
+    signal_dbm: dbm,
+    signal_quality: dbm != null ? rateSignal(dbm, network) : null,
+    cell_tower: info?.cellTower ?? null,
+    frequency_band: info?.frequencyBand ?? null,
+  };
+}
+
+// A native radio query must never hold up a test
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), ms);
+    }),
+  ]).finally(() => clearTimeout(timer)); // no leftover timer once the query answers
 }
 
 let cachedIsp: { isp: string; timestamp: number } | null = null;
@@ -28,8 +75,7 @@ export async function resolvePublicISP(forceFresh: boolean = false): Promise<str
     const res = await fetch(`https://ipwho.is/?fields=connection,success&_t=${Date.now()}`, {
       headers: { 'Cache-Control': 'no-cache, no-store' },
       signal: controller.signal,
-    });
-    clearTimeout(timeout);
+    }).finally(() => clearTimeout(timeout)); // also when the request fails
 
     if (res.ok) {
       const data = await res.json();
@@ -70,35 +116,42 @@ export async function resolvePublicISP(forceFresh: boolean = false): Promise<str
 }
 
 export class SpeedTester {
+  /** One round trip to /ping in ms, or null when it failed or timed out. */
+  private async ping(cleanUrl: string, tag: string): Promise<number | null> {
+    const start = Date.now();
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+
+      const res = await fetch(`${cleanUrl}/ping?_t=${Date.now()}_${tag}`, {
+        method: 'GET',
+        headers: { 'Cache-Control': 'no-cache, no-store' },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeout)); // also when the request fails
+      return res.ok ? Date.now() - start : null;
+    } catch (err) {
+      console.warn(`Ping ${tag} failed:`, err);
+      return null;
+    }
+  }
+
   /**
-   * Measures latency, jitter, and packet loss using 5 round-trip HTTP probes (Industry Standard QoS Probes)
+   * Measures latency, jitter, and packet loss using 10 round-trip HTTP probes (Industry Standard QoS Probes)
    */
   async measureLatencyAndJitter(
     serverUrl: string
   ): Promise<{ latency: number | null; jitter: number | null; packetLoss: number }> {
     const latencies: number[] = [];
-    const totalPings = 5;
+    const totalPings = 10;
     const cleanUrl = serverUrl.replace(/\/+$/, '');
 
+    // The first request opens the connection (DNS, TCP and TLS set-up), so it is not counted
+    await this.ping(cleanUrl, 'warmup');
+
     for (let i = 0; i < totalPings; i++) {
-      const start = Date.now();
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
-
-        const res = await fetch(`${cleanUrl}/ping?_t=${Date.now()}_${i}`, {
-          method: 'GET',
-          headers: { 'Cache-Control': 'no-cache, no-store' },
-          signal: controller.signal,
-        });
-        clearTimeout(timeout);
-
-        if (res.ok) {
-          const duration = Date.now() - start;
-          latencies.push(duration);
-        }
-      } catch (err) {
-        console.warn(`Ping attempt ${i + 1} failed:`, err);
+      const duration = await this.ping(cleanUrl, String(i));
+      if (duration != null) {
+        latencies.push(duration);
       }
     }
 
@@ -132,74 +185,17 @@ export class SpeedTester {
   }
 
   /**
-   * Measures download throughput from /download endpoint
+   * Measures download throughput: 4 parallel connections for 8 s, steady-state speed (see throughput.ts)
    */
-  async measureDownload(serverUrl: string, mb: number = 2): Promise<number | null> {
-    const cleanUrl = serverUrl.replace(/\/+$/, '');
-    const start = Date.now();
-
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 45000);
-
-      const res = await fetch(`${cleanUrl}/download?mb=${mb}&_t=${Date.now()}`, {
-        method: 'GET',
-        headers: { 'Cache-Control': 'no-cache, no-store' },
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-
-      if (!res.ok) {
-        console.warn('Download request failed with status', res.status);
-        return null;
-      }
-
-      const blob = await res.blob();
-      const bytes = blob.size || mb * 1024 * 1024;
-      const durationSec = Math.max((Date.now() - start) / 1000, 0.001);
-      const mbps = (bytes * 8) / 1_000_000 / durationSec;
-      return parseFloat(mbps.toFixed(2));
-    } catch (err) {
-      console.warn('Download speed test failed:', err);
-      return null;
-    }
+  measureDownload(serverUrl: string, onSpeed?: (mbps: number) => void): Promise<number | null> {
+    return measureThroughput('download', serverUrl, onSpeed);
   }
 
   /**
-   * Measures upload throughput by posting dummy binary payload to /upload
+   * Measures upload throughput: 4 parallel connections for 8 s, steady-state speed (see throughput.ts)
    */
-  async measureUpload(serverUrl: string, mb: number = 1): Promise<number | null> {
-    const cleanUrl = serverUrl.replace(/\/+$/, '');
-    const byteLength = mb * 1024 * 1024;
-    const dummyData = new Uint8Array(byteLength);
-
-    const start = Date.now();
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 45000);
-
-      const res = await fetch(`${cleanUrl}/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-        },
-        body: dummyData,
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-
-      if (!res.ok) {
-        console.warn('Upload request failed with status', res.status);
-        return null;
-      }
-
-      const durationSec = Math.max((Date.now() - start) / 1000, 0.001);
-      const mbps = (byteLength * 8) / 1_000_000 / durationSec;
-      return parseFloat(mbps.toFixed(2));
-    } catch (err) {
-      console.warn('Upload speed test failed:', err);
-      return null;
-    }
+  measureUpload(serverUrl: string, onSpeed?: (mbps: number) => void): Promise<number | null> {
+    return measureThroughput('upload', serverUrl, onSpeed);
   }
 
   /**
@@ -210,11 +206,13 @@ export class SpeedTester {
     radio: string | null;
     carrier: string | null;
     isConnected: boolean;
+    signal: SignalInfo;
   }> {
     let network = 'other';
     let radio: string | null = null;
     let carrier: string | null = null;
     let isConnected = true;
+    let signal = NO_SIGNAL;
 
     try {
       // 1. Query NetInfo for active connection interface type
@@ -227,18 +225,22 @@ export class SpeedTester {
         network = 'wifi';
         radio = 'Wi-Fi';
         // Resolve ISP / Provider of the active Wi-Fi or Hotspot gateway (bypass internal SIM)
-        const isp = await resolvePublicISP(true);
-        carrier = isp || 'Wi-Fi';
+        carrier = await resolvePublicISP(true);
+        if (NativeModules.TelephonyModule?.getWifiInfo) {
+          const wifiInfo = await withTimeout(NativeModules.TelephonyModule.getWifiInfo(), 3000).catch(() => null);
+          signal = toSignalInfo(wifiInfo, network);
+        }
       } else if (state.type === NetInfoStateType.cellular) {
         network = 'cellular';
 
         // Query Native Telephony Module (iOS CoreTelephony SIM)
         if (NativeModules.TelephonyModule && NativeModules.TelephonyModule.getCellularInfo) {
           try {
-            const telInfo = await NativeModules.TelephonyModule.getCellularInfo();
+            const telInfo: any = await withTimeout(NativeModules.TelephonyModule.getCellularInfo(), 3000);
             if (telInfo) {
               if (telInfo.carrier && telInfo.carrier !== '--') carrier = telInfo.carrier;
               if (telInfo.radio) radio = telInfo.radio;
+              signal = toSignalInfo(telInfo, network);
             }
           } catch (telErr) {
             console.warn('Native TelephonyModule query failed:', telErr);
@@ -253,14 +255,12 @@ export class SpeedTester {
           radio = details.cellularGeneration.toUpperCase();
         }
         if (!carrier || carrier === '--') {
-          const isp = await resolvePublicISP(true);
-          carrier = isp || (radio ? `${radio} Mobile` : 'Cellular');
+          carrier = await resolvePublicISP(true);
         }
       } else if (state.type === NetInfoStateType.ethernet) {
         network = 'ethernet';
         radio = 'Ethernet';
-        const isp = await resolvePublicISP(true);
-        carrier = isp || 'LAN / Ethernet';
+        carrier = await resolvePublicISP(true);
       }
     } catch (e) {
       console.warn('Failed to get network state:', e);
@@ -268,9 +268,10 @@ export class SpeedTester {
 
     return {
       network,
-      radio: radio || (network === 'wifi' ? 'Wi-Fi' : 'Cellular'),
-      carrier: carrier && carrier !== '--' ? carrier : (network === 'wifi' ? 'Wi-Fi' : 'Cellular'),
+      radio,
+      carrier: carrier && carrier !== '--' ? carrier : null,
       isConnected,
+      signal,
     };
   }
 
@@ -313,20 +314,37 @@ export class SpeedTester {
     onProgress?.({
       phase: 'download',
       latency: pingRes.latency ?? undefined,
-      message: `Downloading ${config.downloadMB} MB payload...`,
-      progressPercent: 45,
+      message: 'Measuring download speed...',
+      progressPercent: 30,
     });
-    const downMbps = await this.measureDownload(config.serverUrl, config.downloadMB);
+    const downMbps = await this.measureDownload(config.serverUrl, liveMbps =>
+      onProgress?.({
+        phase: 'download',
+        latency: pingRes.latency ?? undefined,
+        downSpeed: liveMbps,
+        message: 'Measuring download speed...',
+        progressPercent: 45,
+      })
+    );
 
     // Step 3: Upload
     onProgress?.({
       phase: 'upload',
       latency: pingRes.latency ?? undefined,
       downSpeed: downMbps ?? undefined,
-      message: `Uploading ${config.uploadMB} MB payload...`,
-      progressPercent: 75,
+      message: 'Measuring upload speed...',
+      progressPercent: 65,
     });
-    const upMbps = await this.measureUpload(config.serverUrl, config.uploadMB);
+    const upMbps = await this.measureUpload(config.serverUrl, liveMbps =>
+      onProgress?.({
+        phase: 'upload',
+        latency: pingRes.latency ?? undefined,
+        downSpeed: downMbps ?? undefined,
+        upSpeed: liveMbps,
+        message: 'Measuring upload speed...',
+        progressPercent: 80,
+      })
+    );
 
     // Final result
     onProgress?.({
@@ -347,6 +365,7 @@ export class SpeedTester {
       networkType: netContext.network,
       radioTech: netContext.radio,
       carrier: netContext.carrier,
+      signal: netContext.signal,
     };
   }
 }

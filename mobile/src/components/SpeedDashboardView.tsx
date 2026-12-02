@@ -9,7 +9,6 @@ import {
   Alert,
 } from 'react-native';
 import { AppConfig, Sample } from '../types';
-import { sampleStore } from '../services/sampleStore';
 import { uploader } from '../services/uploader';
 import { SpeedGauge } from './SpeedGauge';
 import { MonitorStatus } from '../services/monitorService';
@@ -49,7 +48,32 @@ import {
   SignalBarsIcon,
   ChevronRightIcon,
 } from './Icons';
+import { isCoverageTestSupported } from '../utils/platformFeatures';
 import { useTranslation } from '../i18n';
+import {
+  continuousTestService,
+  useContinuousSession,
+} from '../services/continuousTestService';
+import {
+  scheduledTestService,
+  useScheduleState,
+  getNextRunAt,
+  describeSchedule,
+} from '../services/scheduledTestService';
+
+import {
+  NOT_MEASURED,
+  displayCarrier,
+  displayRadio,
+} from '../utils/sampleDisplay';
+
+const formatScheduleTime = (ts: number) =>
+  new Date(ts).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 
 export type TestType = 'speed' | 'video_browser' | 'coverage' | 'advance';
 export type ScreenMode =
@@ -64,7 +88,6 @@ export type ScreenMode =
   | 'continuous_testing'
   | 'continuous_result'
   | 'schedule_setup';
-
 
 interface SpeedDashboardViewProps {
   config: AppConfig | null;
@@ -92,17 +115,46 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
   const [screenMode, setScreenMode] = useState<ScreenMode>('home');
 
   // Video & Browser Test State
-  const [videoResults, setVideoResults] = useState<VideoBrowserTestResults | null>(null);
+  const [videoResults, setVideoResults] =
+    useState<VideoBrowserTestResults | null>(null);
+  const [videoSample, setVideoSample] = useState<Sample | null>(null);
   // Coverage Test State
-  const [coverageResults, setCoverageResults] = useState<CoverageTestResults | null>(null);
+  const [coverageResults, setCoverageResults] =
+    useState<CoverageTestResults | null>(null);
+  const [coverageSample, setCoverageSample] = useState<Sample | null>(null);
   // Advance Tests Modal State
   const [showAdvanceModal, setShowAdvanceModal] = useState<boolean>(false);
 
   // Schedule and Continuous Test active states
-  const [activeSchedule, setActiveSchedule] = useState<ScheduledTestConfig | null>(null);
-  const [isContinuousRunning, setIsContinuousRunning] = useState<boolean>(false);
-  const [continuousConfig, setContinuousConfig] = useState<ContinuousTestConfig | null>(null);
-  const [continuousResults, setContinuousResults] = useState<ContinuousTestSessionResults | null>(null);
+  // Continuous & scheduled tests live in services, so they keep running across
+  // tab switches, screen-off and background; this view only reflects their state.
+  const scheduleState = useScheduleState();
+  const activeSchedule: ScheduledTestConfig | null = scheduleState.config;
+  const scheduleNextRunAt = getNextRunAt(scheduleState);
+  const continuousSession = useContinuousSession();
+  const isContinuousRunning = continuousSession.active;
+  const continuousConfig: ContinuousTestConfig | null =
+    continuousSession.config;
+  const [continuousResults, setContinuousResults] =
+    useState<ContinuousTestSessionResults | null>(null);
+  const showContinuousFinished =
+    !continuousSession.active &&
+    !!continuousSession.lastResults &&
+    !continuousSession.resultsSeen;
+
+  const openContinuousResults = (res: ContinuousTestSessionResults) => {
+    continuousTestService.markResultsSeen();
+    setContinuousResults(res);
+    setScreenMode('continuous_result');
+  };
+
+  const stopContinuous = () => {
+    continuousTestService.stop().then(res => {
+      if (res) {
+        openContinuousResults(res);
+      }
+    });
+  };
   const [nearbyCoverage, setNearbyCoverage] = useState<any>(null);
 
   useEffect(() => {
@@ -152,23 +204,12 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
   const last = status.lastSample;
   const lastSpeed = last?.down_mbps ?? 0;
 
-  const carrierName =
-    last?.carrier && last.carrier !== '--' && last.carrier !== 'wifi'
-      ? last.carrier
-      : last?.network === 'wifi'
-        ? 'Wi-Fi'
-        : last?.radio || 'Cellular';
-
-  const radioTech = last?.radio || (last?.network === 'wifi' ? 'Wi-Fi' : '4G');
-  const carrierPillText = `${carrierName}_${radioTech}`;
-
-  // Estimate signal dBm based on connection type
-  const calculatedDbm =
-    last?.network === 'wifi'
-      ? -58
-      : last?.accuracy && last.accuracy < 15
-        ? -88
-        : -101;
+  // What the last real test measured; nothing is shown before the first test
+  const carrierPillText = last
+    ? [displayCarrier(last), displayRadio(last)]
+        .filter(v => v !== NOT_MEASURED)
+        .join('_') || NOT_MEASURED
+    : 'No test yet';
 
   const handleStartCurrentTest = () => {
     if (activeTestType === 'speed') {
@@ -176,7 +217,7 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
       onTestNow();
     } else if (activeTestType === 'video_browser') {
       setScreenMode('video_testing');
-    } else if (activeTestType === 'coverage') {
+    } else if (activeTestType === 'coverage' && isCoverageTestSupported()) {
       setScreenMode('coverage_testing');
     } else if (activeTestType === 'advance') {
       setShowAdvanceModal(true);
@@ -198,7 +239,9 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
     return (
       <SpeedTestResultView
         sample={status.lastSample}
-        testId={status.lastSample?.id ? status.lastSample.id.slice(-2) : '9'}
+        testId={
+          status.lastSample?.id ? status.lastSample.id.slice(-2) : NOT_MEASURED
+        }
         onBack={() => setScreenMode('home')}
         onRunVideoBrowserTest={() => {
           setActiveTestType('video_browser');
@@ -213,31 +256,10 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
     return (
       <VideoBrowserTestProgressView
         onCancel={() => setScreenMode('home')}
-        onComplete={res => {
+        onComplete={(res, sample) => {
           setVideoResults(res);
+          setVideoSample(sample);
           setScreenMode('video_result');
-          const base = status.lastSample;
-          const s: Sample = {
-            id: `vid_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            device_id: base?.device_id || 'dev',
-            ts: Math.floor(Date.now() / 1000),
-            down_mbps: res.ttfbMs ? parseFloat((1200 / res.ttfbMs * 12).toFixed(1)) : (base?.down_mbps || 32.5),
-            up_mbps: base?.up_mbps || 14.0,
-            latency_ms: res.videoDelayMs || 42,
-            jitter_ms: 10.5,
-            packet_loss_pct: 0,
-            network: base?.network || 'cellular',
-            radio: base?.radio || '5G',
-            carrier: base?.carrier || 'Airtel',
-            device_model: base?.device_model || 'Mobile Device',
-            os_platform: base?.os_platform || 'Mobile OS',
-            location_type: base?.location_type || 'Outdoor',
-            lat: base?.lat ?? null,
-            lng: base?.lng ?? null,
-            accuracy: base?.accuracy ?? null,
-            test_type: 'video',
-          };
-          sampleStore.add(s);
         }}
       />
     );
@@ -248,8 +270,8 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
     return (
       <VideoBrowserTestResultView
         results={videoResults}
-        sample={status.lastSample}
-        testId={status.lastSample?.id ? status.lastSample.id.slice(-2) : '10'}
+        sample={videoSample}
+        testId={videoSample?.id ? videoSample.id.slice(-2) : NOT_MEASURED}
         onBack={() => setScreenMode('home')}
         onRunSpeedTest={() => {
           setActiveTestType('speed');
@@ -264,33 +286,11 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
   if (screenMode === 'coverage_testing') {
     return (
       <CoverageTestProgressView
-        status={status}
         onCancel={() => setScreenMode('home')}
-        onComplete={res => {
+        onComplete={(res, sample) => {
           setCoverageResults(res);
+          setCoverageSample(sample);
           setScreenMode('coverage_result');
-          const base = status.lastSample;
-          const s: Sample = {
-            id: `cov_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            device_id: base?.device_id || 'dev',
-            ts: Math.floor(Date.now() / 1000),
-            down_mbps: res.signalDbm ? Math.max(5, Math.round(120 + res.signalDbm)) : (base?.down_mbps || 24.5),
-            up_mbps: base?.up_mbps || 8.5,
-            latency_ms: base?.latency_ms || 35,
-            jitter_ms: 8.0,
-            packet_loss_pct: 0,
-            network: base?.network || 'cellular',
-            radio: res.radioTech || base?.radio || '4G',
-            carrier: res.carrierName || base?.carrier || 'Airtel',
-            device_model: base?.device_model || 'Mobile Device',
-            os_platform: base?.os_platform || 'Mobile OS',
-            location_type: base?.location_type || 'Outdoor',
-            lat: base?.lat ?? null,
-            lng: base?.lng ?? null,
-            accuracy: res.gpsAccuracy || base?.accuracy || null,
-            test_type: 'coverage',
-          };
-          sampleStore.add(s);
         }}
       />
     );
@@ -300,7 +300,7 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
   if (screenMode === 'coverage_result') {
     return (
       <CoverageTestResultView
-        sample={status.lastSample}
+        sample={coverageSample}
         results={coverageResults}
         onBack={() => setScreenMode('home')}
         onRunSpeedTest={() => {
@@ -324,14 +324,17 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
         activeConfig={continuousConfig}
         onBack={() => setScreenMode('home')}
         onStartTest={cfg => {
-          setIsContinuousRunning(true);
-          setContinuousConfig(cfg);
+          continuousTestService.start(cfg);
           setScreenMode('continuous_testing');
         }}
         onStopTest={() => {
-          setIsContinuousRunning(false);
-          setContinuousConfig(null);
-          Alert.alert('Continuous Test Stopped', 'Continuous testing has been halted.');
+          continuousTestService
+            .stop()
+            .then(() => continuousTestService.markResultsSeen());
+          Alert.alert(
+            'Continuous Test Stopped',
+            'Continuous testing has been halted.',
+          );
         }}
       />
     );
@@ -343,60 +346,10 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
       <ContinuousTestProgressView
         config={continuousConfig}
         status={status}
-        onStop={res => {
-          setIsContinuousRunning(false);
-          setContinuousResults(res);
-          setScreenMode('continuous_result');
-          const base = status.lastSample;
-          const s: Sample = {
-            id: `adv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            device_id: base?.device_id || 'dev',
-            ts: Math.floor(Date.now() / 1000),
-            down_mbps: base?.down_mbps || 45.2,
-            up_mbps: base?.up_mbps || 18.0,
-            latency_ms: base?.latency_ms || 22,
-            jitter_ms: 6.5,
-            packet_loss_pct: 0,
-            network: base?.network || 'cellular',
-            radio: base?.radio || '5G',
-            carrier: base?.carrier || 'Airtel',
-            device_model: base?.device_model || 'Mobile Device',
-            os_platform: base?.os_platform || 'Mobile OS',
-            location_type: base?.location_type || 'Outdoor',
-            lat: base?.lat ?? null,
-            lng: base?.lng ?? null,
-            accuracy: base?.accuracy ?? null,
-            test_type: 'advance',
-          };
-          sampleStore.add(s);
-        }}
-        onComplete={res => {
-          setIsContinuousRunning(false);
-          setContinuousResults(res);
-          setScreenMode('continuous_result');
-          const base = status.lastSample;
-          const s: Sample = {
-            id: `adv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            device_id: base?.device_id || 'dev',
-            ts: Math.floor(Date.now() / 1000),
-            down_mbps: base?.down_mbps || 48.5,
-            up_mbps: base?.up_mbps || 20.0,
-            latency_ms: base?.latency_ms || 20,
-            jitter_ms: 5.5,
-            packet_loss_pct: 0,
-            network: base?.network || 'cellular',
-            radio: base?.radio || '5G',
-            carrier: base?.carrier || 'Airtel',
-            device_model: base?.device_model || 'Mobile Device',
-            os_platform: base?.os_platform || 'Mobile OS',
-            location_type: base?.location_type || 'Outdoor',
-            lat: base?.lat ?? null,
-            lng: base?.lng ?? null,
-            accuracy: base?.accuracy ?? null,
-            test_type: 'advance',
-          };
-          sampleStore.add(s);
-        }}
+        // Every cycle is saved as its own real sample by continuousTestService
+        onStop={openContinuousResults}
+        onComplete={openContinuousResults}
+        onMinimize={() => setScreenMode('home')}
       />
     );
   }
@@ -409,7 +362,7 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
         onBackToHome={() => setScreenMode('home')}
         onRestartTest={() => {
           if (continuousConfig) {
-            setIsContinuousRunning(true);
+            continuousTestService.start(continuousConfig);
             setScreenMode('continuous_testing');
           } else {
             setScreenMode('continuous_setup');
@@ -419,7 +372,6 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
     );
   }
 
-
   // 8. RENDER SCHEDULED SETUP SCREEN (Screenshot 3)
   if (screenMode === 'schedule_setup') {
     return (
@@ -427,22 +379,91 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
         activeSchedule={activeSchedule}
         onBack={() => setScreenMode('home')}
         onScheduleTest={cfg => {
-          setActiveSchedule(cfg);
+          scheduledTestService.setSchedule(cfg);
           Alert.alert(
             'Test Scheduled',
-            `Your ${cfg.frequency.toUpperCase()} automated test has been scheduled from ${cfg.fromDate} to ${cfg.toDate}.`
+            `Your automated test runs ${describeSchedule(cfg)}, from ${
+              cfg.fromDate
+            } to ${cfg.toDate}.`,
           );
         }}
         onDisableSchedule={() => {
-          setActiveSchedule(null);
+          scheduledTestService.clearSchedule();
           Alert.alert(
             'Schedule Disabled',
-            'Automated scheduled testing has been disabled.'
+            'Automated scheduled testing has been disabled.',
           );
         }}
       />
     );
   }
+
+  // Active Continuous Test Status & Stop Button (or "finished" shortcut to results)
+  const renderContinuousCard = () => {
+    if (isContinuousRunning && continuousConfig) {
+      const remainingMins = continuousSession.endsAt
+        ? Math.max(
+            0,
+            Math.ceil((continuousSession.endsAt - Date.now()) / 60000),
+          )
+        : continuousConfig.durationMins;
+      return (
+        <TouchableOpacity
+          style={styles.activeScheduleDashboardCard}
+          onPress={() => setScreenMode('continuous_testing')}
+          activeOpacity={0.85}
+        >
+          <View style={styles.activeScheduleDashboardLeft}>
+            <View style={styles.statusDotLive} />
+            <View>
+              <Text style={styles.activeScheduleDashboardTitle}>
+                Continuous Testing Active (
+                {continuousConfig.testType.toUpperCase()})
+              </Text>
+              <Text style={styles.activeScheduleDashboardSub}>
+                Interval: {continuousConfig.gapSeconds}s • Duration:{' '}
+                {continuousConfig.durationMins}m
+              </Text>
+              <Text style={styles.activeScheduleDashboardSub}>
+                Cycle #{Math.max(1, continuousSession.currentCycle)} • ~
+                {remainingMins}m left • Tap to view
+              </Text>
+            </View>
+          </View>
+          <TouchableOpacity
+            style={styles.disableSmallBtn}
+            onPress={stopContinuous}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.disableSmallBtnText}>Stop</Text>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      );
+    }
+    if (showContinuousFinished && continuousSession.lastResults) {
+      const res = continuousSession.lastResults;
+      return (
+        <TouchableOpacity
+          style={styles.activeScheduleDashboardCard}
+          onPress={() => openContinuousResults(res)}
+          activeOpacity={0.85}
+        >
+          <View style={styles.activeScheduleDashboardLeft}>
+            <View>
+              <Text style={styles.activeScheduleDashboardTitle}>
+                Continuous Test Finished ({res.testType.toUpperCase()})
+              </Text>
+              <Text style={styles.activeScheduleDashboardSub}>
+                {res.totalCyclesCompleted} cycles • Tap to view results
+              </Text>
+            </View>
+          </View>
+          <ChevronRightIcon size={18} color="#64748B" />
+        </TouchableOpacity>
+      );
+    }
+    return null;
+  };
 
   // 3. RENDER MAIN HOME TAB (Clean, with START button and 4 test buttons)
   return (
@@ -457,7 +478,8 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
           tintColor="#00A389"
           colors={['#00A389']}
         />
-      }>
+      }
+    >
       {/* Main Center Gauge Card with START Button */}
       <View style={styles.gaugeCard}>
         {/* Top Header Pills (Network & Coverage dBm matching reference mockup) */}
@@ -467,10 +489,15 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <View style={styles.statusDotGreen} />
           </View>
 
-          <View style={styles.coveragePill}>
-            <SignalBarsIcon size={14} color="#10B981" />
-            <Text style={styles.coveragePillText}>{t('filter_coverage', 'Coverage')}: {calculatedDbm} dBm</Text>
-          </View>
+          {last?.signal_dbm != null && (
+            <View style={styles.coveragePill}>
+              <SignalBarsIcon size={14} color="#10B981" />
+              <Text style={styles.coveragePillText}>
+                {t('filter_coverage', 'Coverage')}:{' '}
+                {Math.round(last.signal_dbm)} dBm
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Central START Button / Speed Gauge */}
@@ -494,10 +521,13 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={[
                 styles.testButton,
-                activeTestType === 'speed' ? styles.testButtonActive : styles.testButtonInactive,
+                activeTestType === 'speed'
+                  ? styles.testButtonActive
+                  : styles.testButtonInactive,
               ]}
               onPress={() => setActiveTestType('speed')}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <LightningIcon
                 size={16}
                 color={activeTestType === 'speed' ? '#0F172A' : '#64748B'}
@@ -508,7 +538,8 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                   activeTestType === 'speed'
                     ? styles.testButtonTextActive
                     : styles.testButtonTextInactive,
-                ]}>
+                ]}
+              >
                 {t('filter_speed', 'Speed')} Test
               </Text>
             </TouchableOpacity>
@@ -521,10 +552,13 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                   : styles.testButtonInactive,
               ]}
               onPress={() => setActiveTestType('video_browser')}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <VideoBrowserTestIcon
                 size={16}
-                color={activeTestType === 'video_browser' ? '#0F172A' : '#64748B'}
+                color={
+                  activeTestType === 'video_browser' ? '#0F172A' : '#64748B'
+                }
               />
               <Text
                 style={[
@@ -532,7 +566,8 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                   activeTestType === 'video_browser'
                     ? styles.testButtonTextActive
                     : styles.testButtonTextInactive,
-                ]}>
+                ]}
+              >
                 {t('filter_video', 'Video')} & Browser
               </Text>
             </TouchableOpacity>
@@ -540,38 +575,48 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
 
           {/* Row 2: Coverage Test & Advance Tests */}
           <View style={styles.testButtonsRow}>
-            <TouchableOpacity
-              style={[
-                styles.testButton,
-                activeTestType === 'coverage' ? styles.testButtonActive : styles.testButtonInactive,
-              ]}
-              onPress={() => setActiveTestType('coverage')}
-              activeOpacity={0.85}>
-              <CoverageTestIcon
-                size={16}
-                color={activeTestType === 'coverage' ? '#0F172A' : '#64748B'}
-              />
-              <Text
+            {/* Coverage needs signal data only Android provides: hidden on iPhone */}
+            {isCoverageTestSupported() ? (
+              <TouchableOpacity
                 style={[
-                  styles.testButtonText,
+                  styles.testButton,
                   activeTestType === 'coverage'
-                    ? styles.testButtonTextActive
-                    : styles.testButtonTextInactive,
-                ]}>
-                {t('filter_coverage', 'Coverage')} Test
-              </Text>
-            </TouchableOpacity>
+                    ? styles.testButtonActive
+                    : styles.testButtonInactive,
+                ]}
+                onPress={() => setActiveTestType('coverage')}
+                activeOpacity={0.85}
+              >
+                <CoverageTestIcon
+                  size={16}
+                  color={activeTestType === 'coverage' ? '#0F172A' : '#64748B'}
+                />
+                <Text
+                  style={[
+                    styles.testButtonText,
+                    activeTestType === 'coverage'
+                      ? styles.testButtonTextActive
+                      : styles.testButtonTextInactive,
+                  ]}
+                >
+                  {t('filter_coverage', 'Coverage')} Test
+                </Text>
+              </TouchableOpacity>
+            ) : null}
 
             <TouchableOpacity
               style={[
                 styles.testButton,
-                activeTestType === 'advance' ? styles.testButtonActive : styles.testButtonInactive,
+                activeTestType === 'advance'
+                  ? styles.testButtonActive
+                  : styles.testButtonInactive,
               ]}
               onPress={() => {
                 setActiveTestType('advance');
                 setShowAdvanceModal(true);
               }}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <AdvanceTestsIcon
                 size={16}
                 color={activeTestType === 'advance' ? '#0F172A' : '#64748B'}
@@ -582,7 +627,8 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                   activeTestType === 'advance'
                     ? styles.testButtonTextActive
                     : styles.testButtonTextInactive,
-                ]}>
+                ]}
+              >
                 {t('filter_advance', 'Advance')} Tests
               </Text>
             </TouchableOpacity>
@@ -600,21 +646,31 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={styles.viewResultCard}
               onPress={() => setScreenMode('result')}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <View style={styles.viewResultLeft}>
                 <View style={styles.viewResultIconCircle}>
                   <LightningIcon size={16} color="#00A389" />
                 </View>
                 <View>
-                  <Text style={styles.viewResultTitle}>{t('latest_test_result', 'Latest Test Result')}</Text>
+                  <Text style={styles.viewResultTitle}>
+                    {t('latest_test_result', 'Latest Test Result')}
+                  </Text>
                   <Text style={styles.viewResultSubtitle}>
-                    {last.down_mbps != null ? `${last.down_mbps.toFixed(1)} Mbps Down` : '--'} •{' '}
-                    {last.latency_ms != null ? `${Math.round(last.latency_ms)} ms` : '--'}
+                    {last.down_mbps != null
+                      ? `${last.down_mbps.toFixed(1)} Mbps Down`
+                      : '--'}{' '}
+                    •{' '}
+                    {last.latency_ms != null
+                      ? `${Math.round(last.latency_ms)} ms`
+                      : '--'}
                   </Text>
                 </View>
               </View>
               <View style={styles.viewResultArrow}>
-                <Text style={styles.viewResultDetailsText}>{t('view_details', 'View Details')}</Text>
+                <Text style={styles.viewResultDetailsText}>
+                  {t('view_details', 'View Details')}
+                </Text>
                 <ChevronRightIcon size={16} color="#00A389" />
               </View>
             </TouchableOpacity>
@@ -630,9 +686,13 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                 ]}
               />
               <View>
-                <Text style={styles.monitoringTitle}>{t('background_monitoring', 'Background QoS Monitoring')}</Text>
+                <Text style={styles.monitoringTitle}>
+                  {t('background_monitoring', 'Background QoS Monitoring')}
+                </Text>
                 <Text style={styles.monitoringSubtitle}>
-                  {status.isRunning ? t('status_active', 'Active (Recording samples)') : t('status_idle', 'Idle (Tap to start)')}
+                  {status.isRunning
+                    ? t('status_active', 'Active (Recording samples)')
+                    : t('status_idle', 'Idle (Tap to start)')}
                 </Text>
               </View>
             </View>
@@ -640,19 +700,26 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={[
                 styles.monitoringToggleBtn,
-                status.isRunning ? styles.monitoringStopBtn : styles.monitoringStartBtn,
+                status.isRunning
+                  ? styles.monitoringStopBtn
+                  : styles.monitoringStartBtn,
               ]}
               onPress={onToggleMonitoring}
-              activeOpacity={0.8}>
+              activeOpacity={0.8}
+            >
               {status.isRunning ? (
                 <>
                   <StopIcon size={13} color="#FFFFFF" />
-                  <Text style={styles.monitoringBtnText}>{t('stop_test', 'Stop')}</Text>
+                  <Text style={styles.monitoringBtnText}>
+                    {t('stop_test', 'Stop')}
+                  </Text>
                 </>
               ) : (
                 <>
                   <PlayIcon size={13} color="#FFFFFF" />
-                  <Text style={styles.monitoringBtnText}>{t('start_btn', 'Start')}</Text>
+                  <Text style={styles.monitoringBtnText}>
+                    {t('start_btn', 'Start')}
+                  </Text>
                 </>
               )}
             </TouchableOpacity>
@@ -662,13 +729,20 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
           {nearbyCoverage && nearbyCoverage.operators?.length > 0 && (
             <View style={styles.nearbyCard}>
               <View style={styles.nearbyHeaderRow}>
-                <Text style={styles.nearbyTitle}>⚡ Top Operator in Your Area</Text>
-                <Text style={styles.nearbyRadiusText}>Within {nearbyCoverage.radius_km} km</Text>
+                <Text style={styles.nearbyTitle}>
+                  ⚡ Top Operator in Your Area
+                </Text>
+                <Text style={styles.nearbyRadiusText}>
+                  Within {nearbyCoverage.radius_km} km
+                </Text>
               </View>
               <View style={styles.nearbyOpRow}>
-                <Text style={styles.nearbyOpName}>{nearbyCoverage.operators[0].carrier}</Text>
+                <Text style={styles.nearbyOpName}>
+                  {nearbyCoverage.operators[0].carrier}
+                </Text>
                 <Text style={styles.nearbyOpSpeed}>
-                  Avg {nearbyCoverage.operators[0].avg_down_mbps} Mbps • {nearbyCoverage.operators[0].avg_latency_ms} ms latency
+                  Avg {nearbyCoverage.operators[0].avg_down_mbps} Mbps •{' '}
+                  {nearbyCoverage.operators[0].avg_latency_ms} ms latency
                 </Text>
               </View>
             </View>
@@ -684,15 +758,19 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={styles.viewResultCard}
               onPress={() => setScreenMode('video_result')}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <View style={styles.viewResultLeft}>
                 <View style={styles.viewResultIconCircle}>
                   <VideoBrowserTestIcon size={16} color="#00A389" />
                 </View>
                 <View>
-                  <Text style={styles.viewResultTitle}>Latest Video & Browser Result</Text>
+                  <Text style={styles.viewResultTitle}>
+                    Latest Video & Browser Result
+                  </Text>
                   <Text style={styles.viewResultSubtitle}>
-                    {videoResults.videoDelayMs} ms Video Delay • {videoResults.webDelayMs} ms Web Delay
+                    {videoResults.videoDelayMs ?? NOT_MEASURED} ms Video Delay •{' '}
+                    {videoResults.webDelayMs ?? NOT_MEASURED} ms Web Delay
                   </Text>
                 </View>
               </View>
@@ -707,9 +785,12 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
           <TouchableOpacity
             style={styles.fullWidthActionBtn}
             onPress={() => setScreenMode('video_testing')}
-            activeOpacity={0.85}>
+            activeOpacity={0.85}
+          >
             <VideoBrowserTestIcon size={18} color="#FFFFFF" />
-            <Text style={styles.fullWidthActionBtnText}>Start Video & Browser Test</Text>
+            <Text style={styles.fullWidthActionBtnText}>
+              Start Video & Browser Test
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -722,15 +803,24 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={styles.viewResultCard}
               onPress={() => setScreenMode('coverage_result')}
-              activeOpacity={0.85}>
+              activeOpacity={0.85}
+            >
               <View style={styles.viewResultLeft}>
                 <View style={styles.viewResultIconCircle}>
                   <CoverageTestIcon size={16} color="#00A389" />
                 </View>
                 <View>
-                  <Text style={styles.viewResultTitle}>Latest Coverage Result</Text>
+                  <Text style={styles.viewResultTitle}>
+                    Latest Coverage Result
+                  </Text>
                   <Text style={styles.viewResultSubtitle}>
-                    {coverageResults.signalDbm} dBm • {coverageResults.signalQuality} Signal
+                    {coverageResults.signalDbm != null
+                      ? `${coverageResults.signalDbm} dBm • ${coverageResults.signalQuality} Signal`
+                      : coverageResults.connected
+                      ? `Connected • ${
+                          coverageResults.latencyMs ?? NOT_MEASURED
+                        } ms latency`
+                      : 'No Service'}
                   </Text>
                 </View>
               </View>
@@ -745,9 +835,12 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
           <TouchableOpacity
             style={styles.fullWidthActionBtn}
             onPress={() => setScreenMode('coverage_testing')}
-            activeOpacity={0.85}>
+            activeOpacity={0.85}
+          >
             <CoverageTestIcon size={18} color="#FFFFFF" />
-            <Text style={styles.fullWidthActionBtnText}>Start Coverage Diagnostic Test</Text>
+            <Text style={styles.fullWidthActionBtnText}>
+              Start Coverage Diagnostic Test
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -762,19 +855,25 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
           <TouchableOpacity
             style={styles.fullWidthActionBtn}
             onPress={() => setShowAdvanceModal(true)}
-            activeOpacity={0.85}>
+            activeOpacity={0.85}
+          >
             <AdvanceTestsIcon size={18} color="#FFFFFF" />
-            <Text style={styles.fullWidthActionBtnText}>Run an Advance Test</Text>
+            <Text style={styles.fullWidthActionBtnText}>
+              Run an Advance Test
+            </Text>
           </TouchableOpacity>
 
           <View style={[styles.detailsCard, styles.advanceCardSpacing]}>
             <TouchableOpacity
               style={styles.detailRow}
               onPress={() => setScreenMode('continuous_setup')}
-              activeOpacity={0.7}>
+              activeOpacity={0.7}
+            >
               <View>
                 <Text style={styles.advTitle}>Continuous Test</Text>
-                <Text style={styles.advSubtitle}>Capture network coverage continuously</Text>
+                <Text style={styles.advSubtitle}>
+                  Capture network coverage continuously
+                </Text>
               </View>
               <ChevronRightIcon size={18} color="#64748B" />
             </TouchableOpacity>
@@ -784,10 +883,13 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
             <TouchableOpacity
               style={styles.detailRow}
               onPress={() => setScreenMode('schedule_setup')}
-              activeOpacity={0.7}>
+              activeOpacity={0.7}
+            >
               <View>
                 <Text style={styles.advTitle}>Schedule Test</Text>
-                <Text style={styles.advSubtitle}>Set it once. The app runs tests automatically</Text>
+                <Text style={styles.advSubtitle}>
+                  Set it once. The app runs tests automatically
+                </Text>
               </View>
               <ChevronRightIcon size={18} color="#64748B" />
             </TouchableOpacity>
@@ -800,53 +902,59 @@ export const SpeedDashboardView: React.FC<SpeedDashboardViewProps> = ({
                 <View style={styles.statusDotLive} />
                 <View>
                   <Text style={styles.activeScheduleDashboardTitle}>
-                    Scheduled Testing Active ({activeSchedule.frequency.toUpperCase()})
+                    Scheduled Testing Active (
+                    {activeSchedule.frequency.toUpperCase()})
                   </Text>
                   <Text style={styles.activeScheduleDashboardSub}>
+                    {describeSchedule(activeSchedule)} •{' '}
                     {activeSchedule.fromDate} to {activeSchedule.toDate}
                   </Text>
+                  <Text style={styles.activeScheduleDashboardSub}>
+                    {scheduleState.isRunning
+                      ? 'Running scheduled test now...'
+                      : scheduleNextRunAt
+                      ? `Next: ${
+                          scheduleNextRunAt <= Date.now()
+                            ? 'due now'
+                            : formatScheduleTime(scheduleNextRunAt)
+                        }`
+                      : 'Schedule finished'}
+                    {scheduleState.lastRunAt
+                      ? ` • Last: ${formatScheduleTime(
+                          scheduleState.lastRunAt,
+                        )}`
+                      : ''}
+                  </Text>
+                  {scheduleState.lastOutcome && (
+                    <Text style={styles.activeScheduleDashboardSub}>
+                      {scheduleState.lastOutcome}
+                    </Text>
+                  )}
                 </View>
               </View>
               <TouchableOpacity
                 style={styles.disableSmallBtn}
                 onPress={() => {
-                  setActiveSchedule(null);
-                  Alert.alert('Schedule Disabled', 'Automated scheduled testing has been disabled.');
+                  scheduledTestService.clearSchedule();
+                  Alert.alert(
+                    'Schedule Disabled',
+                    'Automated scheduled testing has been disabled.',
+                  );
                 }}
-                activeOpacity={0.8}>
+                activeOpacity={0.8}
+              >
                 <Text style={styles.disableSmallBtnText}>Disable</Text>
               </TouchableOpacity>
             </View>
           )}
 
           {/* Active Continuous Test Status & Stop Button */}
-          {isContinuousRunning && continuousConfig && (
-            <View style={styles.activeScheduleDashboardCard}>
-              <View style={styles.activeScheduleDashboardLeft}>
-                <View style={styles.statusDotLive} />
-                <View>
-                  <Text style={styles.activeScheduleDashboardTitle}>
-                    Continuous Testing Active ({continuousConfig.testType.toUpperCase()})
-                  </Text>
-                  <Text style={styles.activeScheduleDashboardSub}>
-                    Interval: {continuousConfig.gapSeconds}s • Duration: {continuousConfig.durationMins}m
-                  </Text>
-                </View>
-              </View>
-              <TouchableOpacity
-                style={styles.disableSmallBtn}
-                onPress={() => {
-                  setIsContinuousRunning(false);
-                  setContinuousConfig(null);
-                  Alert.alert('Continuous Test Stopped', 'Continuous testing has been halted.');
-                }}
-                activeOpacity={0.8}>
-                <Text style={styles.disableSmallBtnText}>Stop</Text>
-              </TouchableOpacity>
-            </View>
-          )}
+          {renderContinuousCard()}
         </View>
       )}
+
+      {/* Continuous session keeps running when you leave its screen: show it on every test tab */}
+      {activeTestType !== 'advance' && renderContinuousCard()}
 
       {/* Advance Tests Bottom Sheet Modal (Screenshot 1) */}
       <AdvanceTestModal
